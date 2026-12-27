@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: autoapply
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: AUTOAPPLY_CLOUD_MODE
+        value: "true"
+      - key: AUTOAPPLY_DATA_DIR
+        value: /data
+      - key: AUTOAPPLY_ACCESS_PIN
+        sync: false
+    disk:
+      name: autoapply-data
+      mountPath: /data
+      sizeGB: 2

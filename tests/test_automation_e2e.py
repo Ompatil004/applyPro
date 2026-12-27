@@ -1,0 +1,553 @@
+from __future__ import annotations
+
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Iterator
+
+import pytest
+from fastapi.testclient import TestClient
+from playwright.async_api import async_playwright
+
+from backend.automation.base import FieldResolver, extract_job_details
+from backend.automation.detector import detect_captcha_or_block, detect_platform
+from backend.automation.generic_ats import run_generic_ats_flow
+from backend.automation.workday import run_workday_flow
+from backend.database import Database
+from backend.models import (
+    ApplicationDefaults,
+    EducationEntry,
+    ExperienceEntry,
+    JobStatus,
+    MasterProfile,
+    PersonalInfo,
+    SkillCategory,
+)
+from backend.resume_engine import generate_resume_pdf, render_resume_html, tailor_resume
+
+
+WORKDAY_MOCK_HTML = """<!DOCTYPE html>
+<html>
+<head><title>Software Engineer - Acme Workday</title></head>
+<body>
+  <div data-automation-id="workdayApplication">
+    <h1 data-automation-id="jobPostingHeader">Backend Software Engineer</h1>
+    <div data-automation-id="locations">Austin, TX</div>
+    <div data-automation-id="jobPostingDescription">
+      Build Python and FastAPI microservices using Docker and SQL databases.
+    </div>
+
+    <div id="landing-panel">
+      <button data-automation-id="adventureButton" onclick="showModal()">Apply</button>
+    </div>
+
+    <div id="apply-modal" style="display:none;">
+      <button data-automation-id="applyManually" onclick="startStep1()">Apply Manually</button>
+    </div>
+
+    <div id="step-1" style="display:none;">
+      <h2 data-automation-id="pageHeaderTitle">My Information</h2>
+      <div data-automation-id="formField-firstName">
+        <label for="wd-fname">First Name *</label>
+        <input id="wd-fname" type="text" required />
+      </div>
+      <div data-automation-id="formField-lastName">
+        <label for="wd-lname">Last Name *</label>
+        <input id="wd-lname" type="text" required />
+      </div>
+      <div data-automation-id="formField-email">
+        <label for="wd-email">Email Address *</label>
+        <input id="wd-email" type="email" required />
+      </div>
+      <div data-automation-id="formField-phone">
+        <label for="wd-phone">Phone Number *</label>
+        <input id="wd-phone" type="tel" required />
+      </div>
+      <div data-automation-id="formField-source">
+        <label id="lbl-source">How Did You Hear About Us? *</label>
+        <button type="button" aria-haspopup="listbox" aria-labelledby="lbl-source" onclick="toggleSourceList()">Select One</button>
+        <div id="source-listbox" role="listbox" style="display:none;">
+          <div role="option" onclick="pickSource(this)">LinkedIn</div>
+          <div role="option" onclick="pickSource(this)">Company Website</div>
+        </div>
+      </div>
+      <button type="button" data-automation-id="bottom-navigation-next-button" onclick="goStep2()">Save and Continue</button>
+    </div>
+
+    <div id="step-2" style="display:none;">
+      <h2 data-automation-id="pageHeaderTitle">Application Questions</h2>
+      <div data-automation-id="formField-resume">
+        <label for="wd-resume">Resume / CV *</label>
+        <input id="wd-resume" data-automation-id="file-upload-input-ref" type="file" onchange="markUploaded()" />
+        <span id="upload-status"></span>
+      </div>
+      <div data-automation-id="formField-auth">
+        <fieldset>
+          <legend>Are you legally authorized to work in the United States? *</legend>
+          <label><input type="radio" name="work_auth" value="Yes" required /> Yes</label>
+          <label><input type="radio" name="work_auth" value="No" required /> No</label>
+        </fieldset>
+      </div>
+      <div data-automation-id="formField-custom">
+        <label for="wd-custom-badge">What is your preferred engineering track? *</label>
+        <input id="wd-custom-badge" type="text" required />
+      </div>
+      <button type="button" data-automation-id="bottom-navigation-next-button" onclick="goStep3()">Save and Continue</button>
+    </div>
+
+    <div id="step-3" style="display:none;">
+      <h2 data-automation-id="pageHeaderTitle">Review</h2>
+      <p id="review-summary">Ready to submit application.</p>
+      <button type="button" data-automation-id="bottom-navigation-next-button" onclick="finishSubmit()">Submit</button>
+    </div>
+
+    <div id="done-panel" style="display:none;">
+      <h2>Thank you for applying!</h2>
+      <p>Your application has been submitted.</p>
+    </div>
+  </div>
+
+  <script>
+    function showModal() { document.getElementById('apply-modal').style.display = 'block'; }
+    function startStep1() {
+      document.getElementById('landing-panel').style.display = 'none';
+      document.getElementById('apply-modal').style.display = 'none';
+      document.getElementById('step-1').style.display = 'block';
+    }
+    function toggleSourceList() {
+      const lb = document.getElementById('source-listbox');
+      lb.style.display = lb.style.display === 'none' ? 'block' : 'none';
+    }
+    function pickSource(el) {
+      const btn = document.querySelector('[aria-labelledby="lbl-source"]');
+      btn.innerText = el.innerText;
+      document.getElementById('source-listbox').style.display = 'none';
+    }
+    function markUploaded() {
+      document.getElementById('upload-status').innerText = 'uploaded.pdf';
+    }
+    function goStep2() {
+      document.getElementById('step-1').style.display = 'none';
+      document.getElementById('step-2').style.display = 'block';
+    }
+    function goStep3() {
+      document.getElementById('step-2').style.display = 'none';
+      document.getElementById('step-3').style.display = 'block';
+    }
+    function finishSubmit() {
+      document.getElementById('step-3').style.display = 'none';
+      document.getElementById('done-panel').style.display = 'block';
+    }
+  </script>
+</body>
+</html>
+"""
+
+CAPTCHA_MOCK_HTML = """<!DOCTYPE html>
+<html>
+<head><title>Portal With Captcha</title></head>
+<body>
+  <h1>Apply for Role</h1>
+  <p>Please complete the security check below to verify you are human.</p>
+  <div class="g-recaptcha" data-sitekey="mock-key" style="width:300px;height:80px;">reCAPTCHA</div>
+</body>
+</html>
+"""
+
+GENERIC_PORTAL_HTML = """<!DOCTYPE html>
+<html>
+<head><title>Frontend Engineer - Greenhouse Mock</title></head>
+<body>
+  <div id="grnhse_app">
+    <h1>Frontend Engineer</h1>
+    <div id="content">We need React and TypeScript skills to build fast web UIs.</div>
+    <form id="app-form" onsubmit="event.preventDefault(); document.getElementById('app-form').style.display='none'; document.getElementById('thanks').style.display='block';">
+      <label for="f-name">First Name *</label>
+      <input id="f-name" name="first_name" type="text" required />
+      <label for="l-name">Last Name *</label>
+      <input id="l-name" name="last_name" type="text" required />
+      <label for="email">Email *</label>
+      <input id="email" name="email" type="email" required />
+      <label for="resume">Resume *</label>
+      <input id="resume" name="resume" type="file" />
+      <label for="linkedin">LinkedIn Profile</label>
+      <input id="linkedin" name="linkedin" type="url" />
+      <button type="submit">Submit Application</button>
+    </form>
+    <div id="thanks" style="display:none;">Thank you for applying! Application received.</div>
+  </div>
+</body>
+</html>
+"""
+
+
+class _MockHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path.startswith("/workday"):
+            body = WORKDAY_MOCK_HTML.encode("utf-8")
+        elif self.path.startswith("/captcha"):
+            body = CAPTCHA_MOCK_HTML.encode("utf-8")
+        else:
+            body = GENERIC_PORTAL_HTML.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+@pytest.fixture(scope="module")
+def mock_server_url() -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _build_profile() -> MasterProfile:
+    return MasterProfile(
+        personal=PersonalInfo(
+            first_name="Maya",
+            last_name="Lin",
+            email="maya.lin@example.com",
+            phone="555-777-8899",
+            city="Seattle",
+            state="WA",
+            postal_code="98101",
+            country="United States",
+            linkedin_url="https://linkedin.com/in/mayalin",
+        ),
+        defaults=ApplicationDefaults(
+            work_authorized=True,
+            requires_sponsorship=False,
+            how_did_you_hear="Company Website",
+        ),
+        skills=[SkillCategory(category="Tech", items=["Python", "FastAPI", "React", "TypeScript", "Docker", "SQL"])],
+        experience=[
+            ExperienceEntry(
+                company="Orbit Tech",
+                title="Software Developer",
+                start_date="2024",
+                end_date="2025",
+                bullets=["Built FastAPI and React applications."],
+            )
+        ],
+        education=[EducationEntry(school="UW", degree="B.S.", field_of_study="CS", end_date="2025")],
+    )
+
+
+@pytest.mark.asyncio
+async def test_workday_pause_for_unknown_question_then_resume_and_submit(
+    tmp_path: Path, mock_server_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import backend.automation.base as base_mod
+
+    monkeypatch.setattr(base_mod, "SCREENSHOTS_DIR", tmp_path / "screenshots")
+    db = Database(db_path=tmp_path / "wd.db")
+    profile = _build_profile()
+    db.save_profile(profile)
+
+    tailored = await tailor_resume(profile, "Backend Software Engineer", "Acme", "Python FastAPI Docker SQL")
+    pdf_path = tmp_path / "maya_tailored.pdf"
+    await generate_resume_pdf(render_resume_html(profile, tailored), pdf_path, use_system_chrome=False)
+
+    logs: list[str] = []
+
+    def log_fn(level: str, msg: str) -> None:
+        logs.append(f"{level}:{msg}")
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.goto(f"{mock_server_url}/workday", wait_until="load")
+
+        html = await page.content()
+        assert detect_platform(page.url, html) == "Workday"
+        title, _, loc, jd = await extract_job_details(page, page.url)
+        assert title == "Backend Software Engineer"
+        assert loc == "Austin, TX"
+        assert "FastAPI" in jd
+
+        # First pass: should fill Step 1, advance to Step 2, upload resume, fill radio, and PAUSE on unknown custom field
+        resolver1 = FieldResolver(profile=profile, db=db, job_title=title, job_description=jd)
+        outcome1 = await run_workday_flow(
+            page=page,
+            job_id="job1",
+            profile=profile,
+            resolver=resolver1,
+            resume_pdf_path=pdf_path,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=log_fn,
+        )
+        assert outcome1.status == JobStatus.WAITING_USER
+        assert len(outcome1.pending_questions) == 1
+        assert "preferred engineering track" in outcome1.pending_questions[0].label.lower()
+
+        # Verify uploaded file status updated on page
+        upload_text = await page.locator("#upload-status").inner_text()
+        assert upload_text == "uploaded.pdf"
+
+        # Second pass: provide answer and resume on the exact open page -> advances to Review & auto-submits
+        pq = outcome1.pending_questions[0]
+        resolver2 = FieldResolver(
+            profile=profile,
+            db=db,
+            user_answers={pq.field_id: "Backend Systems"},
+            job_title=title,
+            job_description=jd,
+        )
+        outcome2 = await run_workday_flow(
+            page=page,
+            job_id="job1",
+            profile=profile,
+            resolver=resolver2,
+            resume_pdf_path=pdf_path,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=log_fn,
+        )
+        assert outcome2.status == JobStatus.SUBMITTED
+        assert outcome2.filled_summary.get("What is your preferred engineering track?") == "Backend Systems"
+        assert await page.locator("#wd-custom-badge").input_value() == "Backend Systems"
+        assert await page.locator("#done-panel").is_visible()
+        await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_generic_portal_autosubmit_and_captcha_pause(
+    tmp_path: Path, mock_server_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import backend.automation.base as base_mod
+
+    monkeypatch.setattr(base_mod, "SCREENSHOTS_DIR", tmp_path / "screenshots")
+    db = Database(db_path=tmp_path / "gen.db")
+    profile = _build_profile()
+    db.save_profile(profile)
+
+    tailored = await tailor_resume(profile, "Frontend Engineer", "Greenhouse", "React TypeScript")
+    pdf_path = tmp_path / "maya_frontend.pdf"
+    await generate_resume_pdf(render_resume_html(profile, tailored), pdf_path, use_system_chrome=False)
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+
+        # 1. Generic Greenhouse-style form auto-submit
+        page = await browser.new_page()
+        await page.goto(f"{mock_server_url}/greenhouse", wait_until="load")
+        assert detect_platform(page.url, await page.content()) == "Greenhouse"
+
+        resolver = FieldResolver(profile=profile, db=db)
+        outcome = await run_generic_ats_flow(
+            page=page,
+            job_id="gen1",
+            profile=profile,
+            resolver=resolver,
+            resume_pdf_path=pdf_path,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _lvl, _m: None,
+        )
+        assert outcome.status == JobStatus.SUBMITTED
+        assert await page.locator("#thanks").is_visible()
+
+        # 2. CAPTCHA detection pauses cleanly without bypassing
+        page2 = await browser.new_page()
+        await page2.goto(f"{mock_server_url}/captcha", wait_until="load")
+        captcha_reason = await detect_captcha_or_block(page2)
+        assert captcha_reason is not None and "Resume" in captcha_reason
+        outcome_cap = await run_generic_ats_flow(
+            page=page2,
+            job_id="cap1",
+            profile=profile,
+            resolver=resolver,
+            resume_pdf_path=pdf_path,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _lvl, _m: None,
+        )
+        assert outcome_cap.status == JobStatus.WAITING_USER
+        assert "CAPTCHA" in outcome_cap.pause_reason or "verification" in outcome_cap.pause_reason.lower()
+
+        await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_remote_browser_interaction_on_paused_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import backend.automation.base as base_mod
+    from backend.automation.runner import AutomationManager
+
+    monkeypatch.setattr(base_mod, "SCREENSHOTS_DIR", tmp_path / "screenshots")
+    db = Database(db_path=tmp_path / "remote.db")
+    mgr = AutomationManager(db)
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page(viewport={"width": 1000, "height": 600})
+        await page.set_content(
+            """
+            <div style="padding:40px">
+              <input id="remote-inp" style="position:absolute;left:100px;top:100px;width:200px;height:40px;" />
+            </div>
+            """
+        )
+        mgr._paused_pages["paused_demo"] = page
+
+        status = await mgr.get_paused_browser_status("paused_demo")
+        assert status["has_live_session"] is True
+
+        png = await mgr.capture_paused_screenshot("paused_demo")
+        assert png is not None and png.startswith(b"\x89PNG")
+
+        await mgr.interact_paused_browser("paused_demo", action="click", x=0.15, y=0.20)
+        await mgr.interact_paused_browser("paused_demo", action="type", text="hello-cloud")
+        assert await page.locator("#remote-inp").input_value() == "hello-cloud"
+
+        await browser.close()
+
+
+def test_fastapi_api_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Point API database to isolated temp dir
+    import backend.main as main_mod
+
+    test_db = Database(db_path=tmp_path / "api.db")
+    monkeypatch.setattr(main_mod, "db", test_db)
+    monkeypatch.setattr(main_mod.manager, "db", test_db)
+
+    with TestClient(main_mod.app) as client:
+        assert client.get("/api/health").json() == {"status": "ok"}
+        spa = client.get("/")
+        assert spa.status_code == 200
+        assert '<div id="root"></div>' in spa.text
+
+        prof = _build_profile()
+        put_prof = client.put("/api/profile", json=prof.model_dump())
+        assert put_prof.status_code == 200
+        assert put_prof.json()["personal"]["email"] == "maya.lin@example.com"
+
+        # Settings mask API key cleanly
+        save_set = client.put(
+            "/api/settings",
+            json={
+                "provider": "gemini",
+                "model": "gemini-2.5-flash",
+                "api_key": "AIzaSyTestSecretKey1234",
+                "headless": True,
+                "use_system_chrome": False,
+                "slow_mo_ms": 0,
+                "default_auto_submit": True,
+                "default_tailor_resume": True,
+                "confidence_threshold": 0.78,
+            },
+        )
+        assert save_set.status_code == 200
+        body = save_set.json()
+        assert body["has_api_key"] is True
+        assert "TestSecretKey" not in body["api_key_masked"]
+
+        # Preview resume tailoring endpoint
+        prev = client.post(
+            "/api/resumes/preview-tailor",
+            json={
+                "job_title": "Backend Engineer",
+                "company": "Acme",
+                "job_description": "Need Python, FastAPI, Docker, and SQL.",
+            },
+        )
+        assert prev.status_code == 200
+        assert prev.json()["tailored"]["match_score"] > 0
+        assert "Maya Lin" in prev.json()["html"]
+
+        # Network QR info endpoint (local and behind HTTPS proxy)
+        net = client.get("/api/network-info")
+        assert net.status_code == 200
+        assert net.json()["port"] == 8000
+        for ep in net.json()["endpoints"]:
+            assert "<svg" in ep["qr_svg"]
+
+        net_pub = client.get(
+            "/api/network-info",
+            headers={"x-forwarded-proto": "https", "x-forwarded-host": "autoapply.example.com"},
+        )
+        assert net_pub.status_code == 200
+        assert net_pub.json()["public_origin"] == "https://autoapply.example.com"
+        assert net_pub.json()["endpoints"][0]["url"] == "https://autoapply.example.com"
+        assert "<svg" in net_pub.json()["endpoints"][0]["qr_svg"]
+
+        # Enable PIN protection and verify remote (forwarded) requests are locked until unlocked
+        pin_set = client.put(
+            "/api/settings",
+            json={
+                "provider": "none",
+                "model": "",
+                "api_key": "",
+                "headless": True,
+                "use_system_chrome": False,
+                "slow_mo_ms": 0,
+                "default_auto_submit": True,
+                "default_tailor_resume": True,
+                "confidence_threshold": 0.78,
+                "pin_enabled": True,
+                "new_pin": "2468",
+                "require_pin_on_localhost": False,
+            },
+        )
+        assert pin_set.status_code == 200
+        assert pin_set.json()["pin_enabled"] is True
+        assert pin_set.json()["has_pin"] is True
+
+        # Localhost stays unlocked when require_pin_on_localhost is False
+        assert client.get("/api/auth/status").json()["locked"] is False
+
+        # Remote phone/tunnel client (simulated with x-forwarded-for and isolated cookie jar)
+        remote_client = TestClient(main_mod.app)
+        r_status = remote_client.get("/api/auth/status", headers={"x-forwarded-for": "192.168.1.55"})
+        assert r_status.status_code == 200
+        assert r_status.json()["locked"] is True
+
+        assert remote_client.get("/api/jobs", headers={"x-forwarded-for": "192.168.1.55"}).status_code == 401
+        assert remote_client.post(
+            "/api/auth/unlock",
+            json={"pin": "0000"},
+            headers={"x-forwarded-for": "192.168.1.55"},
+        ).status_code == 401
+
+        ok_unlock = remote_client.post(
+            "/api/auth/unlock",
+            json={"pin": "2468"},
+            headers={"x-forwarded-for": "192.168.1.55"},
+        )
+        assert ok_unlock.status_code == 200
+        assert remote_client.get("/api/jobs", headers={"x-forwarded-for": "192.168.1.55"}).status_code == 200
+
+        remote_client.post("/api/auth/logout")
+        assert remote_client.get("/api/jobs", headers={"x-forwarded-for": "192.168.1.55"}).status_code == 401
+
+        # Cloud mode + env PIN bootstrap check
+        from backend.auth import bootstrap_env_pin
+        from backend.config import is_cloud_mode
+
+        cloud_db = Database(db_path=tmp_path / "cloud.db")
+        monkeypatch.setenv("AUTOAPPLY_CLOUD_MODE", "true")
+        monkeypatch.setenv("AUTOAPPLY_ACCESS_PIN", "9988")
+        assert is_cloud_mode() is True
+        bootstrap_env_pin(cloud_db)
+        cloud_settings = cloud_db.get_settings()
+        assert cloud_settings.pin_enabled is True
+        assert cloud_settings.require_pin_on_localhost is True
+        assert cloud_settings.pin_hash != "9988"
+
+        # Remote browser status returns False when no paused page exists
+        b_status = client.get("/api/jobs/nonexistent/browser/status")
+        assert b_status.status_code == 200
+        assert b_status.json()["has_live_session"] is False

@@ -1,0 +1,586 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from playwright.async_api import Page
+
+from backend.automation.base import FieldResolver, find_first_visible, save_screenshot, try_click_apply_button
+from backend.automation.detector import detect_captcha_or_block, detect_login_wall
+from backend.models import JobStatus, MasterProfile, PendingQuestion
+
+
+@dataclass
+class AutomationOutcome:
+    status: JobStatus
+    pause_reason: str = ""
+    pending_questions: list[PendingQuestion] = field(default_factory=list)
+    filled_summary: dict[str, str] = field(default_factory=dict)
+    screenshot_path: str = ""
+    error_message: str = ""
+
+
+async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
+    """Inspect visible form inputs, textareas, selects, radios, checkboxes, and ARIA listboxes."""
+    return await page.evaluate(
+        """() => {
+            document.querySelectorAll('[data-autoapply-id]').forEach(el => el.removeAttribute('data-autoapply-id'));
+            document.querySelectorAll('[data-autoapply-group]').forEach(el => el.removeAttribute('data-autoapply-group'));
+
+            const isVisible = (el) => {
+                if (!el) return false;
+                const s = window.getComputedStyle(el);
+                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                const rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            };
+
+            const getLabelText = (el) => {
+                if (el.id) {
+                    const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                    if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
+                }
+                const wrapLbl = el.closest('label');
+                if (wrapLbl && wrapLbl.innerText.trim()) return wrapLbl.innerText.trim();
+
+                const ariaLbl = el.getAttribute('aria-label');
+                if (ariaLbl && ariaLbl.trim()) return ariaLbl.trim();
+
+                const labelledBy = el.getAttribute('aria-labelledby');
+                if (labelledBy) {
+                    const parts = labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText?.trim()).filter(Boolean);
+                    if (parts.length) return parts.join(' ');
+                }
+
+                const container = el.closest('[data-automation-id^="formField"], .field, .form-group, .application-question, fieldset, li, tr, div');
+                if (container) {
+                    const heading = container.querySelector('label, legend, .label, [data-automation-id="fieldLabel"], h3, h4, p');
+                    if (heading && heading.innerText.trim() && heading !== el && !heading.contains(el)) {
+                        return heading.innerText.trim();
+                    }
+                    if (heading && heading.innerText.trim() && heading.contains(el)) {
+                        const clone = heading.cloneNode(true);
+                        clone.querySelectorAll('input, select, textarea, button').forEach(n => n.remove());
+                        const txt = clone.innerText.trim();
+                        if (txt) return txt;
+                    }
+                }
+                return el.getAttribute('placeholder') || el.getAttribute('name') || el.id || '';
+            };
+
+            const isRequired = (el, label) => {
+                if (el.required || el.getAttribute('aria-required') === 'true') return true;
+                if (label.includes('*')) return true;
+                const container = el.closest('[data-automation-id^="formField"], .field, .form-group, fieldset');
+                if (container && container.innerText.includes('*')) return true;
+                return false;
+            };
+
+            const results = [];
+            let idx = 0;
+            const seenRadioGroups = new Set();
+
+            const controls = document.querySelectorAll('input, textarea, select, button[aria-haspopup="listbox"], [role="combobox"]');
+            for (const el of controls) {
+                if (!isVisible(el)) continue;
+                const tag = el.tagName.toLowerCase();
+                const type = (el.getAttribute('type') || '').toLowerCase();
+                if (tag === 'input' && ['hidden', 'submit', 'button', 'reset', 'image', 'file', 'password', 'search'].includes(type)) {
+                    continue;
+                }
+                if (el.disabled || el.readOnly) continue;
+
+                // Skip navigation/action buttons that are not dropdowns
+                if (tag === 'button' && el.getAttribute('aria-haspopup') !== 'listbox' && el.getAttribute('role') !== 'combobox') {
+                    continue;
+                }
+
+                if (type === 'radio') {
+                    const groupName = el.getAttribute('name') || el.closest('fieldset, [role="radiogroup"]')?.getAttribute('aria-label') || `radio_${idx}`;
+                    if (seenRadioGroups.has(groupName)) continue;
+                    seenRadioGroups.add(groupName);
+                    const radios = el.getAttribute('name')
+                        ? Array.from(document.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.getAttribute('name'))}"]`))
+                        : [el];
+                    const container = el.closest('fieldset, [role="radiogroup"], [data-automation-id^="formField"], .field, .form-group') || el.parentElement;
+                    let qLabel = '';
+                    if (container) {
+                        const qNode = container.querySelector('legend, .label, p, h3, h4, label:not(:has(input))');
+                        if (qNode) qLabel = qNode.innerText.trim();
+                    }
+                    if (!qLabel) qLabel = groupName;
+                    const options = [];
+                    let checkedVal = '';
+                    const fid = `aa_field_${idx++}`;
+                    radios.forEach((r, rIdx) => {
+                        r.setAttribute('data-autoapply-group', fid);
+                        const rLbl = getLabelText(r) || r.value || `Option ${rIdx + 1}`;
+                        options.push(rLbl.replace(/\\*$/, '').trim());
+                        if (r.checked) checkedVal = rLbl;
+                    });
+                    results.push({
+                        field_id: fid,
+                        label: qLabel.replace(/\\s+/g, ' ').trim(),
+                        field_type: 'radio',
+                        required: isRequired(el, qLabel),
+                        options,
+                        current_value: checkedVal,
+                    });
+                    continue;
+                }
+
+                const fid = `aa_field_${idx++}`;
+                el.setAttribute('data-autoapply-id', fid);
+                const rawLabel = getLabelText(el).replace(/\\s+/g, ' ').trim();
+                if (!rawLabel) continue;
+
+                let fieldType = 'text';
+                let options = [];
+                let currentVal = el.value || '';
+
+                if (tag === 'textarea') {
+                    fieldType = 'textarea';
+                } else if (tag === 'select') {
+                    fieldType = 'select';
+                    options = Array.from(el.options)
+                        .map(o => (o.text || '').trim())
+                        .filter(t => t && !/^select|^choose|^--/i.test(t));
+                    const selOpt = el.options[el.selectedIndex];
+                    currentVal = selOpt && !/^select|^choose|^--/i.test(selOpt.text) ? selOpt.text.trim() : '';
+                } else if (type === 'checkbox') {
+                    fieldType = 'checkbox';
+                    currentVal = el.checked ? 'true' : '';
+                } else if (tag === 'button' || el.getAttribute('role') === 'combobox') {
+                    fieldType = 'listbox';
+                    currentVal = (el.innerText || el.value || '').trim();
+                    if (/^select one$/i.test(currentVal)) currentVal = '';
+                } else if (type === 'number' || type === 'date' || type === 'email' || type === 'tel' || type === 'url') {
+                    fieldType = type;
+                }
+
+                results.push({
+                    field_id: fid,
+                    label: rawLabel.replace(/\\*$/, '').trim(),
+                    field_type: fieldType,
+                    required: isRequired(el, rawLabel),
+                    options,
+                    current_value: currentVal,
+                });
+            }
+            return results;
+        }"""
+    )
+
+
+async def _upload_resume_if_present(
+    page: Page,
+    resume_path: Optional[Path],
+    log_fn: Callable[[str, str], None],
+) -> bool:
+    if not resume_path or not resume_path.exists():
+        return False
+
+    file_inputs = page.locator('input[type="file"]')
+    count = await file_inputs.count()
+    if count == 0:
+        return False
+
+    for i in range(count):
+        inp = file_inputs.nth(i)
+        meta = await inp.evaluate(
+            """(el) => {
+                const container = el.closest('[data-automation-id], .field, .form-group, div');
+                const rect = container ? container.getBoundingClientRect() : null;
+                const containerVisible = rect ? (rect.width > 0 && rect.height > 0) : true;
+                const txt = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (container?.innerText || '')).toLowerCase();
+                const alreadyUploaded = container && /\\.pdf|\\.docx|uploaded|remove/i.test(container.innerText);
+                return { txt, alreadyUploaded, containerVisible };
+            }"""
+        )
+        if not meta.get("containerVisible", True):
+            continue
+        txt = meta.get("txt", "")
+        if "cover" in txt and "resume" not in txt and count > 1:
+            continue
+        if meta.get("alreadyUploaded"):
+            return True
+        try:
+            await inp.set_input_files(str(resume_path))
+            await page.wait_for_timeout(1200)
+            log_fn("success", f"Uploaded tailored resume: {resume_path.name}")
+            return True
+        except Exception as exc:
+            log_fn("warning", f"Could not attach resume to file input #{i + 1}: {exc}")
+    return False
+
+
+async def _fill_control(
+    page: Page,
+    field_meta: dict[str, Any],
+    value: str,
+    log_fn: Callable[[str, str], None],
+) -> bool:
+    fid = field_meta["field_id"]
+    ftype = field_meta["field_type"]
+    label = field_meta["label"]
+
+    if value == "":
+        return False
+
+    try:
+        if ftype == "radio":
+            radios = page.locator(f'input[type="radio"][data-autoapply-group="{fid}"]')
+            r_count = await radios.count()
+            target_low = value.strip().lower()
+            for i in range(r_count):
+                r = radios.nth(i)
+                r_text = await r.evaluate(
+                    """(el) => {
+                        if (el.id) {
+                            const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                            if (l) return l.innerText.trim();
+                        }
+                        const wrap = el.closest('label');
+                        return (wrap ? wrap.innerText : el.value || '').trim();
+                    }"""
+                )
+                r_low = r_text.lower()
+                if r_low == target_low or target_low in r_low or r_low in target_low:
+                    await r.check(force=True)
+                    return True
+            return False
+
+        loc = await find_first_visible(page, f'[data-autoapply-id="{fid}"]')
+        if loc is None:
+            loc = page.locator(f'[data-autoapply-id="{fid}"]').first
+        if ftype == "checkbox":
+            should_check = value.strip().lower() in {"true", "yes", "1", "checked"}
+            if should_check:
+                await loc.check(force=True)
+            return True
+
+        if ftype == "select":
+            options = await loc.evaluate(
+                "(el) => Array.from(el.options).map(o => ({ value: o.value, text: (o.text || '').trim() }))"
+            )
+            target_low = value.strip().lower()
+            best_val = None
+            for opt in options:
+                if opt["text"].lower() == target_low or opt["value"].lower() == target_low:
+                    best_val = opt["value"]
+                    break
+            if best_val is None:
+                for opt in options:
+                    if target_low in opt["text"].lower() or opt["text"].lower() in target_low:
+                        best_val = opt["value"]
+                        break
+            if best_val is not None:
+                await loc.select_option(best_val)
+                return True
+            return False
+
+        if ftype == "listbox":
+            await loc.click()
+            await page.wait_for_timeout(450)
+            listbox_opts = page.locator('[role="listbox"] [role="option"], [data-automation-id="promptOption"]')
+            cnt = await listbox_opts.count()
+            target_low = value.strip().lower()
+            for i in range(cnt):
+                opt_loc = listbox_opts.nth(i)
+                txt = (await opt_loc.inner_text()).strip()
+                if txt.lower() == target_low or target_low in txt.lower():
+                    await opt_loc.click()
+                    await page.wait_for_timeout(250)
+                    return True
+            await page.keyboard.press("Escape")
+            return False
+
+        # Standard text / textarea / email / tel / url / number / date
+        await loc.click()
+        await loc.fill(value)
+        await loc.dispatch_event("change")
+        await loc.dispatch_event("blur")
+        return True
+    except Exception as exc:
+        log_fn("warning", f"Failed filling '{label}': {exc}")
+        return False
+
+
+async def _fill_workday_experience_and_education(
+    page: Page,
+    profile: MasterProfile,
+    log_fn: Callable[[str, str], None],
+) -> None:
+    """Populate Workday's My Experience repeater blocks if empty Add buttons are visible."""
+    try:
+        title_loc = await find_first_visible(page, '[data-automation-id="pageHeaderTitle"], h2')
+        heading = (await title_loc.inner_text()).lower() if title_loc is not None else ""
+    except Exception:
+        heading = ""
+
+    if "experience" not in heading:
+        return
+
+    # If Work Experience section has an Add button and no jobTitle input yet, click Add once
+    if profile.experience:
+        exp = profile.experience[0]
+        job_title_inp = page.locator('[data-automation-id="jobTitle"]').first
+        if not await job_title_inp.is_visible(timeout=400):
+            add_exp = page.locator('[data-automation-id="workExperienceSection"] button[data-automation-id="Add"], [aria-label*="Add Work Experience" i]').first
+            if await add_exp.is_visible(timeout=500):
+                await add_exp.click()
+                await page.wait_for_timeout(600)
+
+        for sel, val in [
+            ('[data-automation-id="jobTitle"]', exp.title),
+            ('[data-automation-id="company"]', exp.company),
+            ('[data-automation-id="location"]', exp.location),
+            ('[data-automation-id="description"]', "\n".join(f"- {b}" for b in exp.bullets)),
+        ]:
+            if val:
+                field_loc = page.locator(sel).first
+                try:
+                    if await field_loc.is_visible(timeout=300) and not (await field_loc.input_value()):
+                        await field_loc.fill(val)
+                except Exception:
+                    pass
+
+    if profile.education:
+        edu = profile.education[0]
+        school_inp = page.locator('[data-automation-id="school"]').first
+        if not await school_inp.is_visible(timeout=400):
+            add_edu = page.locator('[data-automation-id="educationSection"] button[data-automation-id="Add"], [aria-label*="Add Education" i]').first
+            if await add_edu.is_visible(timeout=500):
+                await add_edu.click()
+                await page.wait_for_timeout(600)
+
+        for sel, val in [
+            ('[data-automation-id="school"]', edu.school),
+            ('[data-automation-id="fieldOfStudy"]', edu.field_of_study),
+            ('[data-automation-id="gpa"]', edu.gpa),
+        ]:
+            if val:
+                field_loc = page.locator(sel).first
+                try:
+                    if await field_loc.is_visible(timeout=300) and not (await field_loc.input_value()):
+                        await field_loc.fill(val)
+                except Exception:
+                    pass
+    log_fn("info", "Checked Workday Experience & Education sections.")
+
+
+async def _find_workday_next_or_submit(page: Page) -> tuple[Optional[str], Optional[Any]]:
+    candidates = [
+        'button[data-automation-id="bottom-navigation-next-button"]',
+        'button[data-automation-id="submitButton"]',
+        'button:has-text("Submit")',
+        'button:has-text("Save and Continue")',
+        'button:has-text("Continue")',
+        'button:has-text("Next")',
+    ]
+    for sel in candidates:
+        loc = await find_first_visible(page, sel)
+        if loc is not None:
+            try:
+                txt = (await loc.inner_text()).strip()
+                kind = "submit" if re.search(r"\bsubmit\b", txt, re.I) else "next"
+                return kind, loc
+            except Exception:
+                continue
+    return None, None
+
+
+async def _check_confirmation(page: Page) -> bool:
+    text = (await page.evaluate("() => (document.body?.innerText || '').toLowerCase()")) or ""
+    markers = [
+        "thank you for applying",
+        "application submitted",
+        "application has been submitted",
+        "we have received your application",
+        "your application was submitted",
+        "successfully submitted",
+    ]
+    return any(m in text for m in markers)
+
+
+async def run_workday_flow(
+    page: Page,
+    job_id: str,
+    profile: MasterProfile,
+    resolver: FieldResolver,
+    resume_pdf_path: Optional[Path],
+    auto_submit: bool,
+    confidence_threshold: float,
+    log_fn: Callable[[str, str], None],
+) -> AutomationOutcome:
+    filled_summary: dict[str, str] = {}
+
+    await try_click_apply_button(page, log_fn)
+
+    for step in range(1, 11):
+        await page.wait_for_timeout(1000)
+
+        captcha_msg = await detect_captcha_or_block(page)
+        if captcha_msg:
+            shot = await save_screenshot(page, job_id, f"wd_step{step}_captcha")
+            log_fn("warning", captcha_msg)
+            return AutomationOutcome(
+                status=JobStatus.WAITING_USER,
+                pause_reason=captcha_msg,
+                filled_summary=filled_summary,
+                screenshot_path=shot,
+            )
+
+        login_msg = await detect_login_wall(page)
+        if login_msg:
+            shot = await save_screenshot(page, job_id, f"wd_step{step}_login")
+            log_fn("warning", login_msg)
+            return AutomationOutcome(
+                status=JobStatus.WAITING_USER,
+                pause_reason=login_msg,
+                filled_summary=filled_summary,
+                screenshot_path=shot,
+            )
+
+        if await _check_confirmation(page):
+            shot = await save_screenshot(page, job_id, "submitted")
+            log_fn("success", "Application submission confirmed by Workday.")
+            return AutomationOutcome(
+                status=JobStatus.SUBMITTED,
+                filled_summary=filled_summary,
+                screenshot_path=shot,
+            )
+
+        try:
+            hdr_loc = await find_first_visible(page, '[data-automation-id="pageHeaderTitle"], h2')
+            step_hdr = await hdr_loc.inner_text() if hdr_loc is not None else f"Step {step}"
+        except Exception:
+            step_hdr = f"Step {step}"
+        log_fn("info", f"Processing Workday section: {step_hdr.strip()}")
+
+        await _upload_resume_if_present(page, resume_pdf_path, log_fn)
+        await _fill_workday_experience_and_education(page, profile, log_fn)
+
+        fields = await _scan_form_fields(page)
+        fields_to_resolve = [f for f in fields if not str(f.get("current_value") or "").strip()]
+
+        if fields_to_resolve:
+            resolved_map, pending = await resolver.resolve_batch(
+                fields_to_resolve, confidence_threshold=confidence_threshold
+            )
+            fill_failures: list[PendingQuestion] = []
+            for f in fields_to_resolve:
+                fid = f["field_id"]
+                if fid in resolved_map and resolved_map[fid].confidence >= confidence_threshold:
+                    ok = await _fill_control(page, f, resolved_map[fid].value, log_fn)
+                    if ok:
+                        filled_summary[f["label"]] = resolved_map[fid].value
+                    elif f.get("required", True):
+                        fill_failures.append(
+                            PendingQuestion(
+                                field_id=fid,
+                                label=f["label"],
+                                field_type=f.get("field_type", "text"),
+                                required=True,
+                                options=f.get("options") or [],
+                                suggested_answer=resolved_map[fid].value,
+                                confidence=resolved_map[fid].confidence,
+                            )
+                        )
+
+            all_pending = pending + fill_failures
+            if all_pending:
+                shot = await save_screenshot(page, job_id, f"wd_step{step}_questions")
+                reason = f"{len(all_pending)} required field(s) need your input on '{step_hdr.strip()}'."
+                log_fn("warning", reason)
+                return AutomationOutcome(
+                    status=JobStatus.WAITING_USER,
+                    pause_reason=reason,
+                    pending_questions=all_pending,
+                    filled_summary=filled_summary,
+                    screenshot_path=shot,
+                )
+
+        btn_kind, btn_loc = await _find_workday_next_or_submit(page)
+        if btn_loc is None:
+            shot = await save_screenshot(page, job_id, f"wd_step{step}_paused")
+            return AutomationOutcome(
+                status=JobStatus.WAITING_USER,
+                pause_reason="Could not locate Workday Next/Submit button automatically. Please inspect the browser window and click Resume.",
+                filled_summary=filled_summary,
+                screenshot_path=shot,
+            )
+
+        if btn_kind == "submit":
+            shot = await save_screenshot(page, job_id, "wd_review")
+            if not auto_submit:
+                log_fn("info", "Reached final Submit step (auto-submit disabled). Waiting for your confirmation.")
+                return AutomationOutcome(
+                    status=JobStatus.READY_TO_SUBMIT,
+                    pause_reason="All fields filled. Ready for final confirmation to click Submit.",
+                    filled_summary=filled_summary,
+                    screenshot_path=shot,
+                )
+
+            log_fn("info", "All confidence checks passed. Clicking Submit...")
+            await btn_loc.click()
+            await page.wait_for_timeout(2500)
+
+            captcha_after = await detect_captcha_or_block(page)
+            if captcha_after:
+                shot = await save_screenshot(page, job_id, "wd_submit_captcha")
+                return AutomationOutcome(
+                    status=JobStatus.WAITING_USER,
+                    pause_reason=captcha_after,
+                    filled_summary=filled_summary,
+                    screenshot_path=shot,
+                )
+
+            shot_done = await save_screenshot(page, job_id, "wd_submitted")
+            if await _check_confirmation(page):
+                log_fn("success", "Workday application submitted successfully!")
+                return AutomationOutcome(
+                    status=JobStatus.SUBMITTED,
+                    filled_summary=filled_summary,
+                    screenshot_path=shot_done,
+                )
+            log_fn("success", "Clicked Submit on Workday form; verify confirmation in screenshot.")
+            return AutomationOutcome(
+                status=JobStatus.SUBMITTED,
+                filled_summary=filled_summary,
+                screenshot_path=shot_done,
+            )
+
+        # Intermediate step: Save and Continue
+        log_fn("info", f"Advancing from '{step_hdr.strip()}'...")
+        await btn_loc.click()
+        await page.wait_for_timeout(1600)
+
+        # Check for inline validation errors
+        err_text = await page.evaluate(
+            """() => {
+                const errs = Array.from(document.querySelectorAll('[data-automation-id="errorMessage"], [role="alert"]'))
+                    .filter(e => e.offsetWidth > 0 && e.innerText.trim());
+                return errs.map(e => e.innerText.trim()).slice(0, 3).join(' | ');
+            }"""
+        )
+        if err_text:
+            shot = await save_screenshot(page, job_id, f"wd_step{step}_validation")
+            reason = f"Validation message on '{step_hdr.strip()}': {err_text}"
+            log_fn("warning", reason)
+            return AutomationOutcome(
+                status=JobStatus.WAITING_USER,
+                pause_reason=reason,
+                filled_summary=filled_summary,
+                screenshot_path=shot,
+            )
+
+    shot = await save_screenshot(page, job_id, "wd_max_steps")
+    return AutomationOutcome(
+        status=JobStatus.WAITING_USER,
+        pause_reason="Reached maximum automated Workday steps without final Submit. Please review in browser and click Resume.",
+        filled_summary=filled_summary,
+        screenshot_path=shot,
+    )

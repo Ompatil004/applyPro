@@ -1,0 +1,231 @@
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from playwright.async_api import Page
+
+from backend.automation.base import FieldResolver, find_first_visible, save_screenshot, try_click_apply_button
+from backend.automation.detector import detect_captcha_or_block, detect_login_wall
+from backend.automation.workday import (
+    AutomationOutcome,
+    _check_confirmation,
+    _fill_control,
+    _scan_form_fields,
+    _upload_resume_if_present,
+)
+from backend.models import JobStatus, MasterProfile, PendingQuestion
+
+
+async def _find_generic_action_button(page: Page) -> tuple[Optional[str], Optional[Any]]:
+    submit_selectors = [
+        'button[type="submit"]',
+        'input[type="submit"]',
+        'button:has-text("Submit Application")',
+        'button:has-text("Submit application")',
+        'button:has-text("Send Application")',
+        'button:has-text("Submit")',
+    ]
+    next_selectors = [
+        'button:has-text("Save and Continue")',
+        'button:has-text("Continue")',
+        'button:has-text("Next")',
+        'a:has-text("Next")',
+    ]
+
+    for sel in next_selectors:
+        loc = await find_first_visible(page, sel)
+        if loc is not None:
+            try:
+                txt = (await loc.inner_text()).strip()
+                if len(txt) <= 35 and not re.search(r"submit", txt, re.I):
+                    return "next", loc
+            except Exception:
+                continue
+
+    for sel in submit_selectors:
+        loc = await find_first_visible(page, sel)
+        if loc is not None:
+            try:
+                txt = (await loc.inner_text() if await loc.evaluate("el => el.tagName.toLowerCase()") != "input" else await loc.get_attribute("value") or "Submit").strip()
+                if len(txt) <= 45:
+                    return "submit", loc
+            except Exception:
+                continue
+
+    return None, None
+
+
+async def run_generic_ats_flow(
+    page: Page,
+    job_id: str,
+    profile: MasterProfile,
+    resolver: FieldResolver,
+    resume_pdf_path: Optional[Path],
+    auto_submit: bool,
+    confidence_threshold: float,
+    log_fn: Callable[[str, str], None],
+) -> AutomationOutcome:
+    filled_summary: dict[str, str] = {}
+
+    await try_click_apply_button(page, log_fn)
+
+    for step in range(1, 7):
+        await page.wait_for_timeout(900)
+
+        captcha_msg = await detect_captcha_or_block(page)
+        if captcha_msg:
+            shot = await save_screenshot(page, job_id, f"step{step}_captcha")
+            log_fn("warning", captcha_msg)
+            return AutomationOutcome(
+                status=JobStatus.WAITING_USER,
+                pause_reason=captcha_msg,
+                filled_summary=filled_summary,
+                screenshot_path=shot,
+            )
+
+        login_msg = await detect_login_wall(page)
+        if login_msg:
+            shot = await save_screenshot(page, job_id, f"step{step}_login")
+            log_fn("warning", login_msg)
+            return AutomationOutcome(
+                status=JobStatus.WAITING_USER,
+                pause_reason=login_msg,
+                filled_summary=filled_summary,
+                screenshot_path=shot,
+            )
+
+        if await _check_confirmation(page):
+            shot = await save_screenshot(page, job_id, "submitted")
+            log_fn("success", "Application confirmation detected.")
+            return AutomationOutcome(
+                status=JobStatus.SUBMITTED,
+                filled_summary=filled_summary,
+                screenshot_path=shot,
+            )
+
+        await _upload_resume_if_present(page, resume_pdf_path, log_fn)
+        fields = await _scan_form_fields(page)
+
+        if not fields and step == 1:
+            shot = await save_screenshot(page, job_id, "no_form_found")
+            return AutomationOutcome(
+                status=JobStatus.WAITING_USER,
+                pause_reason="Could not detect fillable application inputs on this page. Navigate to the form in the browser window and click Resume.",
+                filled_summary=filled_summary,
+                screenshot_path=shot,
+            )
+
+        fields_to_resolve = [f for f in fields if not str(f.get("current_value") or "").strip()]
+        if fields_to_resolve:
+            resolved_map, pending = await resolver.resolve_batch(
+                fields_to_resolve, confidence_threshold=confidence_threshold
+            )
+            fill_failures: list[PendingQuestion] = []
+            for f in fields_to_resolve:
+                fid = f["field_id"]
+                if fid in resolved_map and resolved_map[fid].confidence >= confidence_threshold:
+                    ok = await _fill_control(page, f, resolved_map[fid].value, log_fn)
+                    if ok:
+                        filled_summary[f["label"]] = resolved_map[fid].value
+                    elif f.get("required", True):
+                        fill_failures.append(
+                            PendingQuestion(
+                                field_id=fid,
+                                label=f["label"],
+                                field_type=f.get("field_type", "text"),
+                                required=True,
+                                options=f.get("options") or [],
+                                suggested_answer=resolved_map[fid].value,
+                                confidence=resolved_map[fid].confidence,
+                            )
+                        )
+
+            all_pending = pending + fill_failures
+            if all_pending:
+                shot = await save_screenshot(page, job_id, f"step{step}_questions")
+                reason = f"{len(all_pending)} required question(s) need your input before continuing."
+                log_fn("warning", reason)
+                return AutomationOutcome(
+                    status=JobStatus.WAITING_USER,
+                    pause_reason=reason,
+                    pending_questions=all_pending,
+                    filled_summary=filled_summary,
+                    screenshot_path=shot,
+                )
+
+        btn_kind, btn_loc = await _find_generic_action_button(page)
+        if btn_loc is None:
+            shot = await save_screenshot(page, job_id, f"step{step}_no_submit")
+            return AutomationOutcome(
+                status=JobStatus.WAITING_USER,
+                pause_reason="Fields filled, but could not locate a Next or Submit button. Please complete or click Resume.",
+                filled_summary=filled_summary,
+                screenshot_path=shot,
+            )
+
+        if btn_kind == "submit":
+            shot = await save_screenshot(page, job_id, "ready_to_submit")
+            if not auto_submit:
+                log_fn("info", "Form filled cleanly. Waiting for your approval to click Submit.")
+                return AutomationOutcome(
+                    status=JobStatus.READY_TO_SUBMIT,
+                    pause_reason="All fields filled. Click Confirm & Submit to finish applying.",
+                    filled_summary=filled_summary,
+                    screenshot_path=shot,
+                )
+
+            log_fn("info", "All required fields verified. Submitting application...")
+            await btn_loc.click()
+            await page.wait_for_timeout(2500)
+
+            captcha_after = await detect_captcha_or_block(page)
+            if captcha_after:
+                shot_c = await save_screenshot(page, job_id, "submit_captcha")
+                return AutomationOutcome(
+                    status=JobStatus.WAITING_USER,
+                    pause_reason=captcha_after,
+                    filled_summary=filled_summary,
+                    screenshot_path=shot_c,
+                )
+
+            shot_done = await save_screenshot(page, job_id, "submitted")
+            if await _check_confirmation(page):
+                log_fn("success", "Application submitted and confirmed!")
+                return AutomationOutcome(
+                    status=JobStatus.SUBMITTED,
+                    filled_summary=filled_summary,
+                    screenshot_path=shot_done,
+                )
+
+            # Check if browser still shows unresolved HTML5 validation errors
+            invalid_count = await page.evaluate(
+                "() => document.querySelectorAll('input:invalid, select:invalid, textarea:invalid').length"
+            )
+            if invalid_count > 0:
+                return AutomationOutcome(
+                    status=JobStatus.WAITING_USER,
+                    pause_reason=f"{invalid_count} form field(s) failed browser validation. Check the browser window and click Resume.",
+                    filled_summary=filled_summary,
+                    screenshot_path=shot_done,
+                )
+
+            log_fn("success", "Submit button clicked. Please check confirmation screenshot.")
+            return AutomationOutcome(
+                status=JobStatus.SUBMITTED,
+                filled_summary=filled_summary,
+                screenshot_path=shot_done,
+            )
+
+        log_fn("info", f"Advancing to next form page (step {step + 1})...")
+        await btn_loc.click()
+        await page.wait_for_timeout(1500)
+
+    shot = await save_screenshot(page, job_id, "max_steps")
+    return AutomationOutcome(
+        status=JobStatus.WAITING_USER,
+        pause_reason="Reached maximum steps for multi-page portal. Please finish in browser or click Resume.",
+        filled_summary=filled_summary,
+        screenshot_path=shot,
+    )

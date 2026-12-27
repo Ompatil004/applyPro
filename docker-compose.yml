@@ -1,0 +1,17 @@
+services:
+  autoapply:
+    build: .
+    container_name: autoapply
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      AUTOAPPLY_CLOUD_MODE: "true"
+      AUTOAPPLY_DATA_DIR: "/data"
+      AUTOAPPLY_ACCESS_PIN: "${AUTOAPPLY_ACCESS_PIN:-}"
+    volumes:
+      - autoapply_data:/data
+    shm_size: "1gb"
+
+volumes:
+  autoapply_data:
