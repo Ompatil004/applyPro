@@ -292,7 +292,9 @@ class AutomationManager:
                 pdf_path = TAILORED_DIR / f"{base_name}.pdf"
                 docx_path = TAILORED_DIR / f"{base_name}.docx"
 
-                json_path.write_text(tailored.model_dump_json(indent=2), encoding="utf-8")
+                tailored_json = tailored.model_dump_json(indent=2)
+                json_path.write_text(tailored_json, encoding="utf-8")
+                self.db.save_tailored_artifact(job.id, tailored_json)
                 html_resume = render_resume_html(profile, tailored)
                 await generate_resume_pdf(
                     html_resume,

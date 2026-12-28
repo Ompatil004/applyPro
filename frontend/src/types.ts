@@ -164,7 +164,14 @@ export interface NetworkInfoResponse {
   localhost_url: string;
   public_origin?: string;
   cloud_mode?: boolean;
+  storage?: StorageStatus;
   endpoints: NetworkEndpoint[];
+}
+
+export interface StorageStatus {
+  backend: "sqlite" | "postgres" | "mongodb";
+  persistent: boolean;
+  label: string;
 }
 
 export interface PendingQuestion {

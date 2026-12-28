@@ -16,11 +16,13 @@ AutoApply gives you a single web app link you can open on your **laptop, tablet,
 
 All cloud deployment files are included: [Dockerfile](Dockerfile), [docker-compose.yml](docker-compose.yml), [render.yaml](render.yaml), and [railway.toml](railway.toml).
 
-### A. Deploy on Render (Free Tier Blueprint)
+### A. Deploy on Render (Free Tier Blueprint + Permanent Cloud DB)
 1. Push this repository to GitHub (`Ompatil004/applyPro`).
-2. In Render, choose **New → Blueprint** and select this repo ([render.yaml](render.yaml) uses `plan: free`, `AUTOAPPLY_CLOUD_MODE=true`, `AUTOAPPLY_DATA_DIR=/tmp/autoapply_data`, and prompts you for `AUTOAPPLY_ACCESS_PIN`).
-3. Once deployed, open your `https://<your-app>.onrender.com` link on your laptop or phone, unlock with your PIN, and click **Open on Phone** for the QR code.
-4. *Free-tier tip*: Because Render Free resets `/tmp` whenever the instance sleeps or redeploys, use **Master Profile → Export Backup** / **Restore Backup** to save and reload your profile + Q&A bank in one click (or switch `render.yaml` to `plan: starter` with the commented `disk:` block for permanent storage).
+2. In Render, choose **New → Blueprint** and select this repo ([render.yaml](render.yaml) uses `plan: free`, `AUTOAPPLY_CLOUD_MODE=true`, `AUTOAPPLY_DATA_DIR=/tmp/autoapply_data`, generates a persistent `AUTOAPPLY_SESSION_SECRET`, and prompts you for `AUTOAPPLY_ACCESS_PIN`).
+3. **Make your profile, Q&A bank, settings, and job history save permanently for $0/mo** by adding **one** of these free database connection strings under Render → **Environment**:
+   - **MongoDB Atlas (`MONGODB_URI`)**: Create a free M0 cluster, allow Network Access `0.0.0.0/0` (for Render's dynamic IPs), and paste your `mongodb+srv://...` connection string as `MONGODB_URI`.
+   - **Supabase PostgreSQL (`DATABASE_URL`)**: Open Supabase → **Connect** → select **Session Pooler** (IPv4-compatible `...pooler.supabase.com:5432` — do not use the IPv6-only Direct URL on Render Free) and paste it as `DATABASE_URL`.
+4. Once live, open your `https://<your-app>.onrender.com` link on your laptop or phone, unlock with your PIN, and click **Open on Phone** for the QR code.
 
 ### B. Deploy on Railway / Any Docker Host / VPS
 ```bash

@@ -11,10 +11,10 @@ services:
         value: /tmp/autoapply_data
       - key: AUTOAPPLY_ACCESS_PIN
         sync: false
-    # To persist profiles/resumes/cookies across redeploys on a paid Starter plan:
-    # 1. Change plan: free -> plan: starter and AUTOAPPLY_DATA_DIR -> /data
-    # 2. Uncomment the disk block below:
-    # disk:
-    #   name: autoapply-data
-    #   mountPath: /data
-    #   sizeGB: 2
+      - key: AUTOAPPLY_SESSION_SECRET
+        generateValue: true
+      # Optional free permanent database (set ONE of these in Render -> Environment):
+      # - key: MONGODB_URI
+      #   sync: false
+      # - key: DATABASE_URL
+      #   sync: false

@@ -24,17 +24,34 @@ _LOCKOUT_SECONDS = 60
 _failed_attempts: dict[str, list[float]] = {}
 
 
-def _get_session_secret() -> bytes:
+def _get_session_secret(db: Optional[Database] = None) -> bytes:
     env_secret = os.environ.get("AUTOAPPLY_SESSION_SECRET")
     if env_secret:
         return env_secret.encode("utf-8")
+    if db is not None:
+        try:
+            db_secret = db.get_kv("session_secret")
+            if db_secret:
+                return db_secret.strip().encode("utf-8")
+        except Exception:
+            pass
     _SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
     if _SECRET_FILE.exists():
         raw = _SECRET_FILE.read_text(encoding="utf-8").strip()
         if raw:
+            if db is not None:
+                try:
+                    db.set_kv("session_secret", raw)
+                except Exception:
+                    pass
             return raw.encode("utf-8")
     generated = secrets.token_hex(32)
     _SECRET_FILE.write_text(generated, encoding="utf-8")
+    if db is not None:
+        try:
+            db.set_kv("session_secret", generated)
+        except Exception:
+            pass
     return generated.encode("utf-8")
 
 
@@ -57,15 +74,15 @@ def verify_pin(pin: str, stored_hash: str) -> bool:
         return False
 
 
-def create_session_token(pin_hash: str, ttl_seconds: int = 7 * 86400) -> str:
+def create_session_token(pin_hash: str, ttl_seconds: int = 7 * 86400, db: Optional[Database] = None) -> str:
     exp = int(time.time()) + ttl_seconds
     ph_prefix = pin_hash[:16]
     payload = f"{exp}.{ph_prefix}"
-    sig = hmac.new(_get_session_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    sig = hmac.new(_get_session_secret(db), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
 
-def verify_session_token(token: Optional[str], pin_hash: str) -> bool:
+def verify_session_token(token: Optional[str], pin_hash: str, db: Optional[Database] = None) -> bool:
     if not token or not pin_hash:
         return False
     parts = token.split(".")
@@ -80,7 +97,7 @@ def verify_session_token(token: Optional[str], pin_hash: str) -> bool:
     except ValueError:
         return False
     payload = f"{exp_str}.{ph_prefix}"
-    expected_sig = hmac.new(_get_session_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    expected_sig = hmac.new(_get_session_secret(db), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return hmac.compare_digest(sig, expected_sig)
 
 
@@ -102,13 +119,13 @@ def is_https_request(request: Request) -> bool:
     return proto == "https" or request.url.scheme == "https"
 
 
-def is_request_unlocked(request: Request, settings: AppSettings) -> bool:
+def is_request_unlocked(request: Request, settings: AppSettings, db: Optional[Database] = None) -> bool:
     if not settings.pin_enabled or not settings.pin_hash:
         return True
     if not is_cloud_mode() and is_local_request(request) and not settings.require_pin_on_localhost:
         return True
     token = request.cookies.get(SESSION_COOKIE_NAME)
-    return verify_session_token(token, settings.pin_hash)
+    return verify_session_token(token, settings.pin_hash, db=db)
 
 
 def bootstrap_env_pin(db: Database) -> None:

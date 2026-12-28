@@ -594,3 +594,22 @@ def test_fastapi_api_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         restored = client.post("/api/backup", json=bak_data)
         assert restored.status_code == 200
         assert restored.json()["restored"] is True
+
+        # Storage status + tailored resume DB fallback recovery
+        st = client.get("/api/storage-status")
+        assert st.status_code == 200
+        assert st.json()["backend"] == "sqlite"
+
+        from backend.models import JobRecord, TailoredResumeData
+
+        job_rec = JobRecord(
+            url="https://example.com/job/1",
+            title="Full-Stack Engineer",
+            tailored_resume_json_path=str(tmp_path / "missing_file.json"),
+        )
+        test_db.save_job(job_rec)
+        t_data = TailoredResumeData(headline="Full-Stack Engineer", summary="React and Node.js developer.")
+        test_db.save_tailored_artifact(job_rec.id, t_data.model_dump_json())
+        html_resp = client.get(f"/api/jobs/{job_rec.id}/resume-html")
+        assert html_resp.status_code == 200
+        assert "Full-Stack Engineer" in html_resp.text

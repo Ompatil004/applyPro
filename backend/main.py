@@ -26,7 +26,7 @@ from backend.auth import (
     verify_pin,
 )
 from backend.automation.runner import AutomationManager
-from backend.config import FRONTEND_DIST_DIR, RESUMES_DIR, SCREENSHOTS_DIR, ensure_directories, is_cloud_mode
+from backend.config import FRONTEND_DIST_DIR, RESUMES_DIR, SCREENSHOTS_DIR, TAILORED_DIR, ensure_directories, is_cloud_mode
 from backend.database import Database
 from backend.llm_client import LLMClient
 from backend.models import (
@@ -49,8 +49,10 @@ from backend.models import (
 from backend.network import get_network_endpoints
 from backend.resume_engine import (
     extract_text_from_resume,
+    generate_resume_pdf,
     parse_resume_to_profile,
     render_resume_html,
+    save_tailored_docx,
     tailor_resume,
 )
 
@@ -110,7 +112,7 @@ async def pin_auth_middleware(request: Request, call_next):
     path = request.url.path
     if path.startswith("/api/") and path not in _PUBLIC_API_PATHS:
         settings = db.get_settings()
-        if not is_request_unlocked(request, settings):
+        if not is_request_unlocked(request, settings, db=db):
             return JSONResponse({"detail": "PIN unlock required"}, status_code=401)
     return await call_next(request)
 
@@ -123,7 +125,7 @@ async def health() -> dict[str, str]:
 @app.get("/api/auth/status")
 async def auth_status(request: Request) -> dict[str, object]:
     settings = db.get_settings()
-    unlocked = is_request_unlocked(request, settings)
+    unlocked = is_request_unlocked(request, settings, db=db)
     return {
         "locked": not unlocked,
         "pin_enabled": settings.pin_enabled,
@@ -148,7 +150,7 @@ async def auth_unlock(payload: PinUnlockRequest, request: Request, response: Res
         raise HTTPException(status_code=401, detail="Incorrect PIN.")
 
     clear_failed_attempts(rate_key)
-    token = create_session_token(settings.pin_hash)
+    token = create_session_token(settings.pin_hash, db=db)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
@@ -178,7 +180,13 @@ async def network_info(request: Request) -> dict[str, object]:
             public_origin = f"{proto}://{fwd_host}"
     info = get_network_endpoints(port=port, public_origin=public_origin)
     info["cloud_mode"] = is_cloud_mode()
+    info["storage"] = db.storage_info()
     return info
+
+
+@app.get("/api/storage-status")
+async def storage_status() -> dict[str, object]:
+    return db.storage_info()
 
 
 @app.get("/api/events")
@@ -345,7 +353,7 @@ async def update_settings(payload: AppSettingsUpdate, request: Request, response
 
     # Refresh host browser session cookie if PIN was just set so host stays unlocked seamlessly
     if saved.pin_enabled and saved.pin_hash and clean_new_pin:
-        token = create_session_token(saved.pin_hash)
+        token = create_session_token(saved.pin_hash, db=db)
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
             value=token,
@@ -512,25 +520,47 @@ async def browser_interact(job_id: str, req: BrowserInteractRequest) -> dict[str
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+def _load_tailored_for_job(job: JobRecord) -> Optional[TailoredResumeData]:
+    if job.tailored_resume_json_path:
+        json_path = Path(job.tailored_resume_json_path)
+        if json_path.exists():
+            return TailoredResumeData.model_validate_json(json_path.read_text(encoding="utf-8"))
+    raw_db = db.get_tailored_artifact(job.id)
+    if raw_db:
+        return TailoredResumeData.model_validate_json(raw_db)
+    return None
+
+
 @app.get("/api/jobs/{job_id}/resume-pdf")
 async def download_tailored_pdf(job_id: str) -> FileResponse:
     job = db.get_job(job_id)
-    if not job or not job.tailored_resume_pdf_path:
-        raise HTTPException(status_code=404, detail="Tailored resume PDF not generated yet.")
-    path = Path(job.tailored_resume_pdf_path)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    path = Path(job.tailored_resume_pdf_path) if job.tailored_resume_pdf_path else (TAILORED_DIR / f"{job.id}_resume.pdf")
     if not path.exists():
-        raise HTTPException(status_code=404, detail="Tailored resume PDF file missing.")
+        tailored = _load_tailored_for_job(job)
+        if tailored is None:
+            raise HTTPException(status_code=404, detail="Tailored resume PDF not generated yet.")
+        html = render_resume_html(db.get_profile(), tailored)
+        await generate_resume_pdf(html, path, use_system_chrome=db.get_settings().use_system_chrome)
     return FileResponse(path, media_type="application/pdf", filename=path.name)
 
 
 @app.get("/api/jobs/{job_id}/resume-docx")
 async def download_tailored_docx(job_id: str) -> FileResponse:
     job = db.get_job(job_id)
-    if not job or not job.tailored_resume_pdf_path:
-        raise HTTPException(status_code=404, detail="Tailored resume DOCX not generated yet.")
-    docx_path = Path(job.tailored_resume_pdf_path).with_suffix(".docx")
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    docx_path = (
+        Path(job.tailored_resume_pdf_path).with_suffix(".docx")
+        if job.tailored_resume_pdf_path
+        else (TAILORED_DIR / f"{job.id}_resume.docx")
+    )
     if not docx_path.exists():
-        raise HTTPException(status_code=404, detail="Tailored resume DOCX file missing.")
+        tailored = _load_tailored_for_job(job)
+        if tailored is None:
+            raise HTTPException(status_code=404, detail="Tailored resume DOCX not generated yet.")
+        save_tailored_docx(db.get_profile(), tailored, docx_path)
     return FileResponse(
         docx_path,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -541,12 +571,11 @@ async def download_tailored_docx(job_id: str) -> FileResponse:
 @app.get("/api/jobs/{job_id}/resume-html", response_class=HTMLResponse)
 async def preview_job_resume_html(job_id: str) -> HTMLResponse:
     job = db.get_job(job_id)
-    if not job or not job.tailored_resume_json_path:
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    tailored = _load_tailored_for_job(job)
+    if tailored is None:
         raise HTTPException(status_code=404, detail="Tailored resume not generated yet.")
-    json_path = Path(job.tailored_resume_json_path)
-    if not json_path.exists():
-        raise HTTPException(status_code=404, detail="Tailored resume data missing.")
-    tailored = TailoredResumeData.model_validate_json(json_path.read_text(encoding="utf-8"))
     html = render_resume_html(db.get_profile(), tailored)
     return HTMLResponse(content=html)
 

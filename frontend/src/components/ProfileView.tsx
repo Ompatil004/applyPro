@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { Download, Plus, Save, Trash2, Upload } from "lucide-react";
+import { Database, Download, Plus, Save, Trash2, Upload } from "lucide-react";
 import { api } from "../api";
-import type { MasterProfile } from "../types";
+import type { MasterProfile, StorageStatus } from "../types";
 
 interface Props {
   profile: MasterProfile | null;
@@ -100,10 +100,15 @@ export function ProfileView({ profile, onSaved }: Props) {
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
+  const [storage, setStorage] = useState<StorageStatus | null>(null);
 
   useEffect(() => {
     setDraft(profile);
   }, [profile]);
+
+  useEffect(() => {
+    void api.getStorageStatus().then(setStorage).catch(() => {});
+  }, []);
 
   if (!draft) return <div className="card">Loading Master Profile...</div>;
 
@@ -217,6 +222,15 @@ export function ProfileView({ profile, onSaved }: Props) {
       </div>
 
       {statusMsg && <div className="alert alert-info">{statusMsg}</div>}
+
+      {storage && !storage.persistent && (
+        <div className="alert alert-warning" style={{ alignItems: "center" }}>
+          <Database size={18} style={{ flexShrink: 0 }} />
+          <span>
+            <strong>Temporary Storage Active ({storage.label}):</strong> To save your profile, Q&amp;As, and jobs permanently across Render restarts for free, add a <code>MONGODB_URI</code> (MongoDB Atlas) or <code>DATABASE_URL</code> (Supabase Session Pooler) environment variable in Render.
+          </span>
+        </div>
+      )}
 
       {/* Resume Import Card */}
       <div className="card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 14 }}>

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, Lock, Plus, QrCode, Save, Trash2, Zap } from "lucide-react";
+import { CheckCircle2, Database, Lock, Plus, QrCode, Save, Trash2, Zap } from "lucide-react";
 import { api } from "../api";
-import type { AppSettingsPublic, QAEntry } from "../types";
+import type { AppSettingsPublic, QAEntry, StorageStatus } from "../types";
 
 interface Props {
   settings: AppSettingsPublic | null;
@@ -31,6 +31,7 @@ export function SettingsView({ settings, onSettingsUpdated, onOpenConnect }: Pro
   const [newQuestion, setNewQuestion] = useState("");
   const [newAnswer, setNewAnswer] = useState("");
   const [newCategory, setNewCategory] = useState("custom");
+  const [storage, setStorage] = useState<StorageStatus | null>(null);
 
   useEffect(() => {
     if (settings) {
@@ -54,6 +55,7 @@ export function SettingsView({ settings, onSettingsUpdated, onOpenConnect }: Pro
 
   useEffect(() => {
     void loadQA();
+    void api.getStorageStatus().then(setStorage).catch(() => {});
   }, []);
 
   async function handleSaveSettings(clearKey = false, clearPin = false) {
@@ -307,6 +309,21 @@ export function SettingsView({ settings, onSettingsUpdated, onOpenConnect }: Pro
             </div>
           </div>
         </div>
+
+        {storage && (
+          <div
+            className={`alert ${storage.persistent ? "alert-info" : "alert-warning"}`}
+            style={{ marginTop: 4, alignItems: "center" }}
+          >
+            <Database size={17} style={{ flexShrink: 0 }} />
+            <span>
+              <strong>Database Storage:</strong> {storage.label}
+              {!storage.persistent && (
+                <> — Add <code>MONGODB_URI</code> (MongoDB Atlas) or <code>DATABASE_URL</code> (Supabase) in Render Environment Variables so your profile &amp; jobs never reset.</>
+              )}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Q&A Knowledge Base */}

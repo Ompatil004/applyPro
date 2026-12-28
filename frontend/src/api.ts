@@ -6,6 +6,7 @@ import type {
   MasterProfile,
   NetworkInfoResponse,
   QAEntry,
+  StorageStatus,
   TailoredResumeData,
 } from "./types";
 
@@ -45,6 +46,7 @@ export const api = {
     }),
   logout: () => request<{ logged_out: boolean }>("/api/auth/logout", { method: "POST" }),
   getNetworkInfo: () => request<NetworkInfoResponse>("/api/network-info"),
+  getStorageStatus: () => request<StorageStatus>("/api/storage-status"),
 
   getProfile: () => request<MasterProfile>("/api/profile"),
   saveProfile: (profile: MasterProfile) =>
