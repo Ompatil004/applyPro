@@ -362,13 +362,22 @@ async def extract_job_details(page: Page, url: str) -> tuple[str, str, str, str]
     return title[:180], company[:120], location[:120], description[:18000]
 
 
-async def save_screenshot(page: Page, job_id: str, tag: str) -> str:
+async def save_screenshot(
+    page: Page,
+    job_id: str,
+    tag: str,
+    full_page: bool = False,
+    db: Optional[Database] = None,
+) -> str:
     SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
     clean_tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", tag)
     filename = f"{job_id}_{clean_tag}.png"
     target = SCREENSHOTS_DIR / filename
     try:
-        await page.screenshot(path=str(target), full_page=False)
+        png_bytes = await page.screenshot(type="png", full_page=full_page)
+        target.write_bytes(png_bytes)
+        if db is not None:
+            db.save_screenshot_bytes(filename, png_bytes)
         return filename
     except Exception:
         return ""
@@ -399,31 +408,43 @@ async def dismiss_cookie_banners(page: Page) -> None:
         "Necessary only",
         "Reject non-essential",
         "Reject all",
-        "Decline",
-        "Accept all",
+        "Accept all cookies",
         "Agree to all",
         "Accept cookies",
         "Got it",
     ]
-    containers = [
-        '[role="dialog"]:has-text("Cookies")',
-        '[role="dialog"]:has-text("Cookie")',
-        '[aria-label*="cookie" i]',
-        '[id*="cookie" i]',
-        '[class*="cookie" i]',
-        '[data-testid*="cookie" i]',
-    ]
-    for container_sel in containers:
+    for label in button_labels:
         try:
-            container = await find_first_visible(page, container_sel)
-            if container is None:
-                continue
-            for label in button_labels:
-                btn = container.locator(f'button:has-text("{label}")').first
-                if await btn.is_visible(timeout=150):
-                    await btn.click()
-                    await page.wait_for_timeout(350)
-                    return
+            clicked = await page.evaluate(
+                """(lbl) => {
+                    const targetLow = lbl.toLowerCase();
+                    const isVis = (el) => {
+                        const s = window.getComputedStyle(el);
+                        const r = el.getBoundingClientRect();
+                        return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+                    };
+                    const buttons = Array.from(document.querySelectorAll('button, a[role="button"]'));
+                    for (const btn of buttons) {
+                        if (!isVis(btn)) continue;
+                        const txt = (btn.innerText || '').trim().toLowerCase();
+                        if (txt !== targetLow) continue;
+                        let ancestor = btn.parentElement;
+                        for (let depth = 0; depth < 6 && ancestor && ancestor !== document.body; depth++) {
+                            const boxText = (ancestor.innerText || '').toLowerCase();
+                            if (boxText.includes('cookie') && boxText.length < 1500) {
+                                btn.click();
+                                return true;
+                            }
+                            ancestor = ancestor.parentElement;
+                        }
+                    }
+                    return false;
+                }""",
+                label,
+            )
+            if clicked:
+                await page.wait_for_timeout(350)
+                return
         except Exception:
             continue
 

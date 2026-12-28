@@ -437,6 +437,58 @@ async def test_generic_portal_autosubmit_and_captcha_pause(
         )
         assert outcome_radix.status == JobStatus.SUBMITTED
         assert outcome_radix.filled_summary.get("I agree to the Privacy Policy") == "true"
+        assert outcome_radix.pre_submit_screenshot_path.endswith("_before_submit.png")
+
+        # 5. Pre-filled dial code (+91) on tel input gets completed cleanly + non-HTML5 validation error blocks false SUBMITTED
+        page5 = await browser.new_page()
+        await page5.set_content(
+            """<!DOCTYPE html><html><body>
+              <form novalidate onsubmit="event.preventDefault(); const ph=document.getElementById('ph').value; if (ph.replace(/\\D/g,'').length < 10) { document.getElementById('err').style.display='block'; return; } document.body.innerHTML='<p>Thank you for applying!</p>';">
+                <label for="fn3">Full name *</label><input id="fn3" type="text" required />
+                <label for="em3">Email *</label><input id="em3" type="email" required />
+                <label for="ph">Phone number *</label><input id="ph" type="tel" value="+91" required />
+                <div id="err" style="display:none;color:red;">This field is required and can not be left empty.</div>
+                <button type="submit">Submit</button>
+              </form>
+            </body></html>"""
+        )
+        outcome_phone = await run_generic_ats_flow(
+            page=page5,
+            job_id="ph1",
+            profile=profile,
+            resolver=resolver,
+            resume_pdf_path=pdf_path,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _lvl, _m: None,
+        )
+        assert outcome_phone.status == JobStatus.SUBMITTED
+        assert "555" in outcome_phone.filled_summary.get("Phone number", "")
+        assert outcome_phone.pre_submit_screenshot_path.endswith("_before_submit.png")
+
+        # 6. Validation error after Submit must pause in WAITING_USER instead of falsely marking SUBMITTED
+        page6 = await browser.new_page()
+        await page6.set_content(
+            """<!DOCTYPE html><html><body>
+              <form novalidate onsubmit="event.preventDefault(); document.getElementById('err6').style.display='block';">
+                <label for="fn6">Full name *</label><input id="fn6" type="text" required />
+                <div id="err6" style="display:none;color:red;">This field is required and can not be left empty.</div>
+                <button type="submit">Submit</button>
+              </form>
+            </body></html>"""
+        )
+        outcome_val_err = await run_generic_ats_flow(
+            page=page6,
+            job_id="val1",
+            profile=profile,
+            resolver=resolver,
+            resume_pdf_path=pdf_path,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _lvl, _m: None,
+        )
+        assert outcome_val_err.status == JobStatus.WAITING_USER
+        assert "validation error" in outcome_val_err.pause_reason.lower()
 
         await browser.close()
 

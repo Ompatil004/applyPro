@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import os
 import re
 import sqlite3
@@ -506,6 +507,19 @@ class Database:
 
     def get_tailored_artifact(self, job_id: str) -> Optional[str]:
         return self._store.kv_get(f"tailored:{job_id}")
+
+    def save_screenshot_bytes(self, filename: str, png_bytes: bytes) -> None:
+        encoded = base64.b64encode(png_bytes).decode("ascii")
+        self._store.kv_set(f"shot:{filename}", encoded, utc_now_iso())
+
+    def get_screenshot_bytes(self, filename: str) -> Optional[bytes]:
+        raw = self._store.kv_get(f"shot:{filename}")
+        if not raw:
+            return None
+        try:
+            return base64.b64decode(raw)
+        except Exception:
+            return None
 
     def list_qa(self) -> list[QAEntry]:
         return [QAEntry(**row) for row in self._store.qa_list()]

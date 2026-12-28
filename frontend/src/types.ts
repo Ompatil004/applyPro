@@ -209,7 +209,9 @@ export interface JobRecord {
   tailoring_notes: string[];
   tailored_resume_json_path?: string | null;
   tailored_resume_pdf_path?: string | null;
+  pre_submit_screenshot_path?: string | null;
   screenshot_path?: string | null;
+  submitted_url?: string;
   pause_reason: string;
   pending_questions: PendingQuestion[];
   filled_summary: Record<string, string>;

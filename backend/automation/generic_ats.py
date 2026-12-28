@@ -20,6 +20,7 @@ from backend.automation.workday import (
     _fill_control,
     _scan_form_fields,
     _upload_resume_if_present,
+    verify_submission_outcome,
 )
 from backend.models import JobStatus, MasterProfile, PendingQuestion
 
@@ -82,7 +83,7 @@ async def run_generic_ats_flow(
 
         blocking_msg = await has_blocking_interstitial(page)
         if blocking_msg:
-            shot = await save_screenshot(page, job_id, f"step{step}_captcha")
+            shot = await save_screenshot(page, job_id, f"step{step}_captcha", db=resolver.db)
             log_fn("warning", blocking_msg)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
@@ -93,7 +94,7 @@ async def run_generic_ats_flow(
 
         login_msg = await detect_login_wall(page)
         if login_msg:
-            shot = await save_screenshot(page, job_id, f"step{step}_login")
+            shot = await save_screenshot(page, job_id, f"step{step}_login", db=resolver.db)
             log_fn("warning", login_msg)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
@@ -103,12 +104,13 @@ async def run_generic_ats_flow(
             )
 
         if await _check_confirmation(page):
-            shot = await save_screenshot(page, job_id, "submitted")
+            shot = await save_screenshot(page, job_id, "submitted", full_page=True, db=resolver.db)
             log_fn("success", "Application confirmation detected.")
             return AutomationOutcome(
                 status=JobStatus.SUBMITTED,
                 filled_summary=filled_summary,
                 screenshot_path=shot,
+                submitted_url=page.url,
             )
 
         await dismiss_cookie_banners(page)
@@ -116,7 +118,7 @@ async def run_generic_ats_flow(
         fields = await _scan_form_fields(page)
 
         if not fields and step == 1:
-            shot = await save_screenshot(page, job_id, "no_form_found")
+            shot = await save_screenshot(page, job_id, "no_form_found", db=resolver.db)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
                 pause_reason="Could not detect fillable application inputs on this page. Navigate to the form in the browser window and click Resume.",
@@ -151,7 +153,7 @@ async def run_generic_ats_flow(
 
             all_pending = pending + fill_failures
             if all_pending:
-                shot = await save_screenshot(page, job_id, f"step{step}_questions")
+                shot = await save_screenshot(page, job_id, f"step{step}_questions", db=resolver.db)
                 reason = f"{len(all_pending)} required question(s) need your input before continuing."
                 log_fn("warning", reason)
                 return AutomationOutcome(
@@ -164,7 +166,7 @@ async def run_generic_ats_flow(
 
         btn_kind, btn_loc = await _find_generic_action_button(page)
         if btn_loc is None:
-            shot = await save_screenshot(page, job_id, f"step{step}_no_submit")
+            shot = await save_screenshot(page, job_id, f"step{step}_no_submit", db=resolver.db)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
                 pause_reason="Fields filled, but could not locate a Next or Submit button. Please complete or click Resume.",
@@ -175,7 +177,7 @@ async def run_generic_ats_flow(
         if btn_kind == "submit":
             captcha_before_submit = await detect_captcha_or_block(page)
             if captcha_before_submit:
-                shot_c = await save_screenshot(page, job_id, f"step{step}_captcha")
+                shot_c = await save_screenshot(page, job_id, f"step{step}_captcha", db=resolver.db)
                 log_fn("warning", captcha_before_submit)
                 return AutomationOutcome(
                     status=JobStatus.WAITING_USER,
@@ -184,61 +186,57 @@ async def run_generic_ats_flow(
                     screenshot_path=shot_c,
                 )
 
-            shot = await save_screenshot(page, job_id, "ready_to_submit")
+            pre_shot = await save_screenshot(page, job_id, "before_submit", full_page=True, db=resolver.db)
             if not auto_submit:
                 log_fn("info", "Form filled cleanly. Waiting for your approval to click Submit.")
                 return AutomationOutcome(
                     status=JobStatus.READY_TO_SUBMIT,
                     pause_reason="All fields filled. Click Confirm & Submit to finish applying.",
                     filled_summary=filled_summary,
-                    screenshot_path=shot,
+                    pre_submit_screenshot_path=pre_shot,
+                    screenshot_path=pre_shot,
                 )
 
+            pre_url = page.url
             log_fn("info", "All required fields verified. Submitting application...")
             await btn_loc.click()
-            await page.wait_for_timeout(2500)
+            await page.wait_for_timeout(2000)
 
             captcha_after = await detect_captcha_or_block(page)
             if captcha_after:
-                shot_c = await save_screenshot(page, job_id, "submit_captcha")
+                shot_c = await save_screenshot(page, job_id, "submit_captcha", db=resolver.db)
                 return AutomationOutcome(
                     status=JobStatus.WAITING_USER,
                     pause_reason=captcha_after,
                     filled_summary=filled_summary,
+                    pre_submit_screenshot_path=pre_shot,
                     screenshot_path=shot_c,
                 )
 
-            shot_done = await save_screenshot(page, job_id, "submitted")
-            if await _check_confirmation(page):
-                log_fn("success", "Application submitted and confirmed!")
+            verdict, msg = await verify_submission_outcome(page, pre_url)
+            shot_done = await save_screenshot(page, job_id, "submitted", full_page=True, db=resolver.db)
+            if verdict == "confirmed":
+                log_fn("success", msg)
                 return AutomationOutcome(
                     status=JobStatus.SUBMITTED,
                     filled_summary=filled_summary,
+                    pre_submit_screenshot_path=pre_shot,
                     screenshot_path=shot_done,
+                    submitted_url=page.url,
                 )
 
-            # Check if browser still shows unresolved HTML5 validation errors
-            invalid_count = await page.evaluate(
-                "() => document.querySelectorAll('input:invalid, select:invalid, textarea:invalid').length"
-            )
-            if invalid_count > 0:
-                return AutomationOutcome(
-                    status=JobStatus.WAITING_USER,
-                    pause_reason=f"{invalid_count} form field(s) failed browser validation. Check the browser window and click Resume.",
-                    filled_summary=filled_summary,
-                    screenshot_path=shot_done,
-                )
-
-            log_fn("success", "Submit button clicked. Please check confirmation screenshot.")
+            log_fn("warning", msg)
             return AutomationOutcome(
-                status=JobStatus.SUBMITTED,
+                status=JobStatus.WAITING_USER,
+                pause_reason=msg,
                 filled_summary=filled_summary,
+                pre_submit_screenshot_path=pre_shot,
                 screenshot_path=shot_done,
             )
 
         captcha_before_next = await detect_captcha_or_block(page)
         if captcha_before_next:
-            shot_c = await save_screenshot(page, job_id, f"step{step}_captcha")
+            shot_c = await save_screenshot(page, job_id, f"step{step}_captcha", db=resolver.db)
             log_fn("warning", captcha_before_next)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,

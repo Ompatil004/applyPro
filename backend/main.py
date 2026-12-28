@@ -440,6 +440,8 @@ async def rerun_job(job_id: str) -> JobRecord:
     job.pause_reason = ""
     job.error_message = ""
     job.pending_questions = []
+    job.pre_submit_screenshot_path = None
+    job.submitted_url = ""
     job.logs.append(JobLogEntry(level="info", message="Re-queued for automation run."))
     saved = db.save_job(job)
     await manager.enqueue_job(job.id)
@@ -581,12 +583,15 @@ async def preview_job_resume_html(job_id: str) -> HTMLResponse:
 
 
 @app.get("/api/screenshots/{filename}")
-async def get_screenshot(filename: str) -> FileResponse:
+async def get_screenshot(filename: str) -> Response:
     safe_name = Path(filename).name
     target = (SCREENSHOTS_DIR / safe_name).resolve()
-    if not str(target).startswith(str(SCREENSHOTS_DIR.resolve())) or not target.exists():
-        raise HTTPException(status_code=404, detail="Screenshot not found.")
-    return FileResponse(target, media_type="image/png")
+    if str(target).startswith(str(SCREENSHOTS_DIR.resolve())) and target.exists():
+        return FileResponse(target, media_type="image/png")
+    png_bytes = db.get_screenshot_bytes(safe_name)
+    if png_bytes:
+        return Response(content=png_bytes, media_type="image/png")
+    raise HTTPException(status_code=404, detail="Screenshot not found.")
 
 
 # Serve built frontend SPA when available

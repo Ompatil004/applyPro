@@ -24,7 +24,9 @@ class AutomationOutcome:
     pause_reason: str = ""
     pending_questions: list[PendingQuestion] = field(default_factory=list)
     filled_summary: dict[str, str] = field(default_factory=dict)
+    pre_submit_screenshot_path: str = ""
     screenshot_path: str = ""
+    submitted_url: str = ""
     error_message: str = ""
 
 
@@ -171,6 +173,15 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
                     if (/^select one$/i.test(currentVal)) currentVal = '';
                 } else if (type === 'number' || type === 'date' || type === 'email' || type === 'tel' || type === 'url') {
                     fieldType = type;
+                }
+
+                // A prefilled dial code like "+91" or "+1" with no subscriber digits is still unfilled
+                const isPhoneField = fieldType === 'tel' || /phone|mobile|telephone/i.test(rawLabel);
+                if (isPhoneField && currentVal) {
+                    const digits = currentVal.replace(/\\D/g, '');
+                    if (digits.length <= 4) {
+                        currentVal = '';
+                    }
                 }
 
                 results.push({
@@ -379,8 +390,29 @@ async def _fill_control(
             return False
 
         # Standard text / textarea / email / tel / url / number / date
+        is_phone = ftype == "tel" or any(w in label.lower() for w in ("phone", "mobile", "telephone"))
+        final_value = value
+        if is_phone:
+            try:
+                existing_val = (await loc.input_value()).strip()
+            except Exception:
+                existing_val = ""
+            digits_only_existing = re.sub(r"\D", "", existing_val)
+            if existing_val.startswith("+") and 1 <= len(digits_only_existing) <= 4 and not value.strip().startswith("+"):
+                final_value = f"{existing_val} {value.strip()}"
+
         await loc.click()
-        await loc.fill(value)
+        await loc.fill(final_value)
+        if is_phone:
+            try:
+                after_val = await loc.input_value()
+                digits_target = re.sub(r"\D", "", value)
+                if digits_target and digits_target[-6:] not in re.sub(r"\D", "", after_val):
+                    await loc.click()
+                    await loc.press("End")
+                    await loc.type(value.strip(), delay=20)
+            except Exception:
+                pass
         await loc.dispatch_event("change")
         await loc.dispatch_event("blur")
         return True
@@ -482,8 +514,92 @@ async def _check_confirmation(page: Page) -> bool:
         "we have received your application",
         "your application was submitted",
         "successfully submitted",
+        "thank you for your interest",
+        "application received",
     ]
     return any(m in text for m in markers)
+
+
+async def _collect_validation_errors(page: Page) -> str:
+    return (
+        await page.evaluate(
+            """() => {
+                const isVis = (el) => {
+                    const s = window.getComputedStyle(el);
+                    const r = el.getBoundingClientRect();
+                    return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+                };
+                const msgs = [];
+                const pushMsg = (txt) => {
+                    const clean = (txt || '').replace(/\\s+/g, ' ').trim();
+                    if (clean && clean.length < 220 && !msgs.includes(clean)) msgs.push(clean);
+                };
+
+                const errSelectors = [
+                    '[data-automation-id="errorMessage"]',
+                    '[role="alert"]',
+                    '.error-message',
+                    '.field-error',
+                    '.invalid-feedback'
+                ];
+                for (const sel of errSelectors) {
+                    for (const el of document.querySelectorAll(sel)) {
+                        if (isVis(el)) pushMsg(el.innerText);
+                    }
+                }
+
+                // Catch styled-component / React error spans or aria-invalid fields
+                const phraseRe = /(this field is required|can ?not be left empty|please enter a valid|is required|must not be empty|invalid phone)/i;
+                for (const el of document.querySelectorAll('p, span, div, small')) {
+                    if (!isVis(el) || el.children.length > 2) continue;
+                    const txt = (el.innerText || '').trim();
+                    if (txt && txt.length < 180 && phraseRe.test(txt)) {
+                        pushMsg(txt);
+                    }
+                }
+
+                const invalids = Array.from(document.querySelectorAll('input:invalid, select:invalid, textarea:invalid, [aria-invalid="true"]')).filter(isVis);
+                if (msgs.length === 0 && invalids.length > 0) {
+                    pushMsg(`${invalids.length} field(s) marked invalid.`);
+                }
+                return msgs.slice(0, 3).join(' | ');
+            }"""
+        )
+    ) or ""
+
+
+async def verify_submission_outcome(
+    page: Page,
+    pre_submit_url: str,
+) -> tuple[str, str]:
+    """Return ('confirmed', msg), ('validation_error', msg), or ('still_on_form', msg)."""
+    for _ in range(4):
+        if await _check_confirmation(page):
+            return "confirmed", "Application submission confirmed."
+        await page.wait_for_timeout(800)
+
+    err_msg = await _collect_validation_errors(page)
+    if err_msg:
+        return "validation_error", f"Submission blocked by validation error: {err_msg}"
+
+    still_has_submit = await page.evaluate(
+        """() => {
+            const btns = Array.from(document.querySelectorAll('button[type="submit"], input[type="submit"], button[data-automation-id="bottom-navigation-next-button"]'));
+            return btns.some(el => {
+                const s = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                const txt = (el.innerText || el.value || '').toLowerCase();
+                return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0 && txt.includes('submit');
+            });
+        }"""
+    )
+    if page.url == pre_submit_url and still_has_submit:
+        return (
+            "still_on_form",
+            "Clicked Submit, but the application form remained open without confirmation. Check the snapshot or Remote Browser View.",
+        )
+
+    return "confirmed", "Form submitted and transitioned away cleanly."
 
 
 async def run_workday_flow(
@@ -505,7 +621,7 @@ async def run_workday_flow(
 
         blocking_msg = await has_blocking_interstitial(page)
         if blocking_msg:
-            shot = await save_screenshot(page, job_id, f"wd_step{step}_captcha")
+            shot = await save_screenshot(page, job_id, f"wd_step{step}_captcha", db=resolver.db)
             log_fn("warning", blocking_msg)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
@@ -516,7 +632,7 @@ async def run_workday_flow(
 
         login_msg = await detect_login_wall(page)
         if login_msg:
-            shot = await save_screenshot(page, job_id, f"wd_step{step}_login")
+            shot = await save_screenshot(page, job_id, f"wd_step{step}_login", db=resolver.db)
             log_fn("warning", login_msg)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
@@ -526,12 +642,13 @@ async def run_workday_flow(
             )
 
         if await _check_confirmation(page):
-            shot = await save_screenshot(page, job_id, "submitted")
+            shot = await save_screenshot(page, job_id, "submitted", full_page=True, db=resolver.db)
             log_fn("success", "Application submission confirmed by Workday.")
             return AutomationOutcome(
                 status=JobStatus.SUBMITTED,
                 filled_summary=filled_summary,
                 screenshot_path=shot,
+                submitted_url=page.url,
             )
 
         try:
@@ -574,7 +691,7 @@ async def run_workday_flow(
 
             all_pending = pending + fill_failures
             if all_pending:
-                shot = await save_screenshot(page, job_id, f"wd_step{step}_questions")
+                shot = await save_screenshot(page, job_id, f"wd_step{step}_questions", db=resolver.db)
                 reason = f"{len(all_pending)} required field(s) need your input on '{step_hdr.strip()}'."
                 log_fn("warning", reason)
                 return AutomationOutcome(
@@ -587,7 +704,7 @@ async def run_workday_flow(
 
         btn_kind, btn_loc = await _find_workday_next_or_submit(page)
         if btn_loc is None:
-            shot = await save_screenshot(page, job_id, f"wd_step{step}_paused")
+            shot = await save_screenshot(page, job_id, f"wd_step{step}_paused", db=resolver.db)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
                 pause_reason="Could not locate Workday Next/Submit button automatically. Please inspect the browser window and click Resume.",
@@ -597,7 +714,7 @@ async def run_workday_flow(
 
         captcha_before_btn = await detect_captcha_or_block(page)
         if captcha_before_btn:
-            shot_c = await save_screenshot(page, job_id, f"wd_step{step}_captcha")
+            shot_c = await save_screenshot(page, job_id, f"wd_step{step}_captcha", db=resolver.db)
             log_fn("warning", captcha_before_btn)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
@@ -607,42 +724,51 @@ async def run_workday_flow(
             )
 
         if btn_kind == "submit":
-            shot = await save_screenshot(page, job_id, "wd_review")
+            pre_shot = await save_screenshot(page, job_id, "before_submit", full_page=True, db=resolver.db)
             if not auto_submit:
                 log_fn("info", "Reached final Submit step (auto-submit disabled). Waiting for your confirmation.")
                 return AutomationOutcome(
                     status=JobStatus.READY_TO_SUBMIT,
                     pause_reason="All fields filled. Ready for final confirmation to click Submit.",
                     filled_summary=filled_summary,
-                    screenshot_path=shot,
+                    pre_submit_screenshot_path=pre_shot,
+                    screenshot_path=pre_shot,
                 )
 
+            pre_url = page.url
             log_fn("info", "All confidence checks passed. Clicking Submit...")
             await btn_loc.click()
-            await page.wait_for_timeout(2500)
+            await page.wait_for_timeout(2000)
 
             captcha_after = await detect_captcha_or_block(page)
             if captcha_after:
-                shot = await save_screenshot(page, job_id, "wd_submit_captcha")
+                shot = await save_screenshot(page, job_id, "wd_submit_captcha", db=resolver.db)
                 return AutomationOutcome(
                     status=JobStatus.WAITING_USER,
                     pause_reason=captcha_after,
                     filled_summary=filled_summary,
+                    pre_submit_screenshot_path=pre_shot,
                     screenshot_path=shot,
                 )
 
-            shot_done = await save_screenshot(page, job_id, "wd_submitted")
-            if await _check_confirmation(page):
-                log_fn("success", "Workday application submitted successfully!")
+            verdict, msg = await verify_submission_outcome(page, pre_url)
+            shot_done = await save_screenshot(page, job_id, "submitted", full_page=True, db=resolver.db)
+            if verdict == "confirmed":
+                log_fn("success", msg)
                 return AutomationOutcome(
                     status=JobStatus.SUBMITTED,
                     filled_summary=filled_summary,
+                    pre_submit_screenshot_path=pre_shot,
                     screenshot_path=shot_done,
+                    submitted_url=page.url,
                 )
-            log_fn("success", "Clicked Submit on Workday form; verify confirmation in screenshot.")
+
+            log_fn("warning", msg)
             return AutomationOutcome(
-                status=JobStatus.SUBMITTED,
+                status=JobStatus.WAITING_USER,
+                pause_reason=msg,
                 filled_summary=filled_summary,
+                pre_submit_screenshot_path=pre_shot,
                 screenshot_path=shot_done,
             )
 

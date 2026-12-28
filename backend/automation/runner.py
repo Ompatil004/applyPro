@@ -368,8 +368,12 @@ class AutomationManager:
             job.pending_questions = outcome.pending_questions
             if outcome.filled_summary:
                 job.filled_summary = {**job.filled_summary, **outcome.filled_summary}
+            if outcome.pre_submit_screenshot_path:
+                job.pre_submit_screenshot_path = outcome.pre_submit_screenshot_path
             if outcome.screenshot_path:
                 job.screenshot_path = outcome.screenshot_path
+            if outcome.submitted_url:
+                job.submitted_url = outcome.submitted_url
             if outcome.error_message:
                 job.error_message = outcome.error_message
 

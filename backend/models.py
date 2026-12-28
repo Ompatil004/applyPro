@@ -257,7 +257,9 @@ class JobRecord(BaseModel):
     tailoring_notes: list[str] = Field(default_factory=list)
     tailored_resume_json_path: Optional[str] = None
     tailored_resume_pdf_path: Optional[str] = None
+    pre_submit_screenshot_path: Optional[str] = None
     screenshot_path: Optional[str] = None
+    submitted_url: str = ""
     pause_reason: str = ""
     pending_questions: list[PendingQuestion] = Field(default_factory=list)
     filled_summary: dict[str, str] = Field(default_factory=dict)

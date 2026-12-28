@@ -58,6 +58,8 @@ export function DashboardView({
   const [saveToQa, setSaveToQa] = useState(true);
   const [resumeModalJobId, setResumeModalJobId] = useState<string | null>(null);
   const [zoomedShotUrl, setZoomedShotUrl] = useState<string | null>(null);
+  const [proofModalOpen, setProofModalOpen] = useState(false);
+  const [proofTab, setProofTab] = useState<"data" | "pre_submit" | "confirmation">("data");
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [remoteHasSession, setRemoteHasSession] = useState(false);
   const [remoteUrl, setRemoteUrl] = useState("");
@@ -407,6 +409,25 @@ export function DashboardView({
                 </div>
 
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {(selectedJob.pre_submit_screenshot_path ||
+                    selectedJob.screenshot_path ||
+                    Object.keys(selectedJob.filled_summary).length > 0) && (
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={() => {
+                        setProofTab(
+                          selectedJob.pre_submit_screenshot_path
+                            ? "pre_submit"
+                            : Object.keys(selectedJob.filled_summary).length > 0
+                            ? "data"
+                            : "confirmation"
+                        );
+                        setProofModalOpen(true);
+                      }}
+                    >
+                      <Eye size={14} /> View Submitted Form &amp; Data
+                    </button>
+                  )}
                   <button className="btn btn-secondary btn-sm" onClick={() => void handleRerun(selectedJob.id)}>
                     <RefreshCw size={14} /> Re-run
                   </button>
@@ -681,18 +702,49 @@ export function DashboardView({
                 </div>
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <strong style={{ fontSize: "0.88rem" }}>Latest Browser Snapshot</strong>
-                  {selectedJob.screenshot_path ? (
-                    <img
-                      className="screenshot-img"
-                      src={`/api/screenshots/${encodeURIComponent(selectedJob.screenshot_path)}?t=${encodeURIComponent(selectedJob.updated_at)}`}
-                      alt="Browser step snapshot"
-                      onClick={() =>
-                        setZoomedShotUrl(
-                          `/api/screenshots/${encodeURIComponent(selectedJob.screenshot_path!)}?t=${encodeURIComponent(selectedJob.updated_at)}`
-                        )
-                      }
-                    />
+                  <strong style={{ fontSize: "0.88rem" }}>
+                    {selectedJob.status === "SUBMITTED" ? "Confirmation & Filled Form Snapshots" : "Latest Browser Snapshot"}
+                  </strong>
+                  {selectedJob.screenshot_path || selectedJob.pre_submit_screenshot_path ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      {selectedJob.screenshot_path && (
+                        <div>
+                          {selectedJob.pre_submit_screenshot_path && (
+                            <div style={{ fontSize: "0.76rem", fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
+                              Last Page / Confirmation Snapshot
+                            </div>
+                          )}
+                          <img
+                            className="screenshot-img"
+                            src={`/api/screenshots/${encodeURIComponent(selectedJob.screenshot_path)}?t=${encodeURIComponent(selectedJob.updated_at)}`}
+                            alt="Browser step snapshot"
+                            onClick={() =>
+                              setZoomedShotUrl(
+                                `/api/screenshots/${encodeURIComponent(selectedJob.screenshot_path!)}?t=${encodeURIComponent(selectedJob.updated_at)}`
+                              )
+                            }
+                          />
+                        </div>
+                      )}
+                      {selectedJob.pre_submit_screenshot_path &&
+                        selectedJob.pre_submit_screenshot_path !== selectedJob.screenshot_path && (
+                          <div>
+                            <div style={{ fontSize: "0.76rem", fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
+                              Pre-Submit Filled Form (Full Page)
+                            </div>
+                            <img
+                              className="screenshot-img"
+                              src={`/api/screenshots/${encodeURIComponent(selectedJob.pre_submit_screenshot_path)}?t=${encodeURIComponent(selectedJob.updated_at)}`}
+                              alt="Pre-submit filled form snapshot"
+                              onClick={() =>
+                                setZoomedShotUrl(
+                                  `/api/screenshots/${encodeURIComponent(selectedJob.pre_submit_screenshot_path!)}?t=${encodeURIComponent(selectedJob.updated_at)}`
+                                )
+                              }
+                            />
+                          </div>
+                        )}
+                    </div>
                   ) : (
                     <div style={{ border: "1px dashed var(--border)", borderRadius: 10, padding: 28, textAlign: "center", color: "var(--text-muted)", fontSize: "0.84rem" }}>
                       Screenshot appears once browser navigation starts or pauses.
@@ -723,6 +775,122 @@ export function DashboardView({
           )}
         </div>
       </div>
+
+      {/* Submitted Form & Filled Data Modal */}
+      {proofModalOpen && selectedJob && (
+        <div className="modal-backdrop" onClick={() => setProofModalOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ padding: "12px 18px", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <div>
+                <strong>Submitted Form &amp; Filled Data</strong>
+                <div style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
+                  {selectedJob.title || "Application"} {selectedJob.company ? `· ${selectedJob.company}` : ""} ({selectedJob.status.replace(/_/g, " ")})
+                </div>
+              </div>
+              <button className="btn btn-secondary btn-sm" onClick={() => setProofModalOpen(false)}>
+                Close
+              </button>
+            </div>
+
+            <div style={{ padding: "10px 18px", borderBottom: "1px solid var(--border)", display: "flex", gap: 8, flexWrap: "wrap", background: "var(--surface-muted)" }}>
+              <button
+                className={`tab-btn ${proofTab === "pre_submit" ? "active" : ""}`}
+                onClick={() => setProofTab("pre_submit")}
+              >
+                Pre-Submit Filled Form
+              </button>
+              <button
+                className={`tab-btn ${proofTab === "confirmation" ? "active" : ""}`}
+                onClick={() => setProofTab("confirmation")}
+              >
+                Last Page / Confirmation
+              </button>
+              <button
+                className={`tab-btn ${proofTab === "data" ? "active" : ""}`}
+                onClick={() => setProofTab("data")}
+              >
+                All Filled Data ({Object.keys(selectedJob.filled_summary).length})
+              </button>
+            </div>
+
+            <div style={{ padding: 18, overflowY: "auto", flex: 1 }}>
+              {proofTab === "data" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                  <div style={{ fontSize: "0.84rem", color: "var(--text-muted)", wordBreak: "break-all" }}>
+                    <div><strong>Application URL:</strong> {selectedJob.url}</div>
+                    {selectedJob.submitted_url && (
+                      <div><strong>Final URL After Submit:</strong> {selectedJob.submitted_url}</div>
+                    )}
+                  </div>
+                  {selectedJob.tailored_resume_pdf_path && (
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          setProofModalOpen(false);
+                          setResumeModalJobId(selectedJob.id);
+                        }}
+                      >
+                        <Eye size={14} /> Preview Submitted Resume
+                      </button>
+                      <a
+                        className="btn btn-secondary btn-sm"
+                        href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/resume-pdf`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        <FileDown size={14} /> Download PDF
+                      </a>
+                    </div>
+                  )}
+                  {Object.keys(selectedJob.filled_summary).length === 0 ? (
+                    <div style={{ color: "var(--text-muted)", fontSize: "0.88rem" }}>
+                      No auto-filled fields recorded for this run yet.
+                    </div>
+                  ) : (
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: 10 }}>
+                      {Object.entries(selectedJob.filled_summary).map(([label, val]) => (
+                        <div key={label} style={{ border: "1px solid var(--border)", borderRadius: 9, padding: "9px 12px", background: "var(--surface-muted)" }}>
+                          <div style={{ fontSize: "0.78rem", fontWeight: 600, color: "var(--text-muted)" }}>{label}</div>
+                          <div style={{ fontSize: "0.9rem", color: "var(--text)", wordBreak: "break-word", marginTop: 2 }}>{val}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {proofTab === "pre_submit" && (
+                selectedJob.pre_submit_screenshot_path ? (
+                  <img
+                    src={`/api/screenshots/${encodeURIComponent(selectedJob.pre_submit_screenshot_path)}?t=${encodeURIComponent(selectedJob.updated_at)}`}
+                    alt="Full-page pre-submit filled form"
+                    style={{ width: "100%", borderRadius: 10, border: "1px solid var(--border)" }}
+                  />
+                ) : (
+                  <div style={{ padding: 32, textAlign: "center", color: "var(--text-muted)" }}>
+                    Pre-submit full-page snapshot is captured automatically right before clicking Submit on new runs.
+                  </div>
+                )
+              )}
+
+              {proofTab === "confirmation" && (
+                selectedJob.screenshot_path ? (
+                  <img
+                    src={`/api/screenshots/${encodeURIComponent(selectedJob.screenshot_path)}?t=${encodeURIComponent(selectedJob.updated_at)}`}
+                    alt="Last page confirmation snapshot"
+                    style={{ width: "100%", borderRadius: 10, border: "1px solid var(--border)" }}
+                  />
+                ) : (
+                  <div style={{ padding: 32, textAlign: "center", color: "var(--text-muted)" }}>
+                    No confirmation / last page snapshot recorded yet.
+                  </div>
+                )
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Resume Preview Modal */}
       {resumeModalJobId && (
