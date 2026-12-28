@@ -425,7 +425,10 @@ export function DashboardView({
                         setProofModalOpen(true);
                       }}
                     >
-                      <Eye size={14} /> View Submitted Form &amp; Data
+                      <Eye size={14} />{" "}
+                      {selectedJob.status === "SUBMITTED"
+                        ? "View Submitted Form & Data"
+                        : "View Form Snapshot & Data"}
                     </button>
                   )}
                   <button className="btn btn-secondary btn-sm" onClick={() => void handleRerun(selectedJob.id)}>

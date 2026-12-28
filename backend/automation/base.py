@@ -65,13 +65,13 @@ class FieldResolver:
         q = f" {norm_label} "
 
         # 2. High-confidence canonical personal & application fields
-        # Check specific compound concepts before generic ones
+        # Check full-name compound variants before "first name" / "last name" so "First and Last Name" maps to full_name
+        if any(tok in q for tok in (" full name ", " legal name ", " your name ", " first and last name ", " first last name ")) or norm_label == "name":
+            return ResolvedField(p.full_name, 0.97 if p.full_name else 0.0, "profile")
         if any(tok in q for tok in (" first name ", " given name ", " fname ")) or norm_label == "first":
             return ResolvedField(p.first_name, 0.98 if p.first_name else 0.0, "profile")
         if any(tok in q for tok in (" last name ", " family name ", " surname ", " lname ")) or norm_label == "last":
             return ResolvedField(p.last_name, 0.98 if p.last_name else 0.0, "profile")
-        if any(tok in q for tok in (" full name ", " legal name ", " your name ")) or norm_label == "name":
-            return ResolvedField(p.full_name, 0.97 if p.full_name else 0.0, "profile")
         if " email " in q or " e mail " in q:
             return ResolvedField(p.email, 0.99 if p.email else 0.0, "profile")
         if " phone country " in q or " country phone " in q or " dial code " in q:
@@ -131,6 +131,9 @@ class FieldResolver:
         if " degree " in q:
             deg = self.profile.education[0].degree if self.profile.education else d.highest_education
             return ResolvedField(self._match_option(deg, options), 0.86 if deg else 0.0, "profile")
+        if any(tok in q for tok in (" major field of study ", " field of study ", " major ", " branch ", " specialisation ", " specialization ")):
+            field = self.profile.education[0].field_of_study if self.profile.education else ""
+            return ResolvedField(field, 0.86 if field else 0.0, "profile")
         if " gpa " in q:
             gpa = self.profile.education[0].gpa if self.profile.education else ""
             return ResolvedField(gpa, 0.86 if gpa else 0.0, "profile")
@@ -322,13 +325,16 @@ async def extract_job_details(page: Page, url: str) -> tuple[str, str, str, str]
     if wd_loc and not location:
         location = wd_loc.get_text(" ", strip=True)
 
-    # 3. Greenhouse / Lever / Ashby / generic selectors
+    # 3. Greenhouse / Lever / Ashby / MS Forms / generic selectors
     if not title:
-        h1 = soup.find("h1")
-        if h1:
-            title = h1.get_text(" ", strip=True)
-        elif soup.title:
-            title = soup.title.get_text(" ", strip=True).split("|")[0].split("-")[0].strip()
+        for hdr_sel in ('[data-automation-id="formTitle"]', '[role="heading"][aria-level="1"]', "h1"):
+            hdr = soup.select_one(hdr_sel)
+            if hdr and hdr.get_text(" ", strip=True):
+                title = hdr.get_text(" ", strip=True)
+                break
+        if not title and soup.title:
+            raw_title = soup.title.get_text(" ", strip=True)
+            title = re.split(r"\s+\|\s+|\s+-\s+|\s+–\s+", raw_title)[0].strip()
 
     if not company:
         og_site = soup.find("meta", attrs={"property": "og:site_name"})
@@ -481,15 +487,40 @@ async def try_click_apply_button(page: Page, log_fn: Callable[[str, str], None])
                     log_fn("info", f"Clicking '{btn_text}' to open application form...")
                     await loc.click()
                     await page.wait_for_timeout(1500)
-                    # Workday often opens a modal asking Autofill vs Apply Manually
-                    manual = await find_first_visible(
+                    # Workday or Avature often opens a modal/chooser asking Apply Manually or Upload From Computer
+                    chooser = await find_first_visible(
                         page,
-                        '[data-automation-id="applyManually"], a:has-text("Apply Manually"), button:has-text("Apply Manually")',
+                        '[data-automation-id="applyManually"], a:has-text("Apply Manually"), button:has-text("Apply Manually"), '
+                        'a:has-text("Upload From Computer"), button:has-text("Upload From Computer"), '
+                        'a:has-text("Upload Resume"), button:has-text("Upload Resume")',
                     )
-                    if manual is not None:
-                        log_fn("info", "Selecting 'Apply Manually' in Workday modal...")
-                        await manual.click()
+                    if chooser is not None:
+                        chooser_txt = (await chooser.inner_text()).strip()
+                        log_fn("info", f"Selecting '{chooser_txt}' on application method step...")
+                        await chooser.click()
                         await page.wait_for_timeout(1500)
+                    return True
+        except Exception:
+            continue
+
+    # Also check intermediate method-chooser pages (e.g., Avature ApplicationMethods)
+    chooser_selectors = [
+        'a:has-text("Upload From Computer")',
+        'button:has-text("Upload From Computer")',
+        'a:has-text("Upload Resume")',
+        'button:has-text("Upload Resume")',
+        'a:has-text("Fill Manually")',
+        'button:has-text("Fill Manually")',
+    ]
+    for sel in chooser_selectors:
+        try:
+            loc = await find_first_visible(page, sel)
+            if loc is not None:
+                btn_text = (await loc.inner_text()).strip()
+                if len(btn_text) <= 45:
+                    log_fn("info", f"Clicking '{btn_text}' to open application inputs...")
+                    await loc.click()
+                    await page.wait_for_timeout(1500)
                     return True
         except Exception:
             continue

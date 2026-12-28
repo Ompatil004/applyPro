@@ -118,6 +118,13 @@ async def run_generic_ats_flow(
         fields = await _scan_form_fields(page)
 
         if not fields and step == 1:
+            clicked_more = await try_click_apply_button(page, log_fn)
+            if clicked_more:
+                await page.wait_for_timeout(1200)
+                await _upload_resume_if_present(page, resume_pdf_path, log_fn)
+                fields = await _scan_form_fields(page)
+
+        if not fields and step == 1:
             shot = await save_screenshot(page, job_id, "no_form_found", db=resolver.db)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
@@ -175,6 +182,13 @@ async def run_generic_ats_flow(
             )
 
         if btn_kind == "submit":
+            btn_text_low = ""
+            try:
+                btn_text_low = (await btn_loc.inner_text()).strip().lower()
+            except Exception:
+                pass
+            if any(phrase in btn_text_low for phrase in ("send me the link", "email me a link", "send login link")):
+                log_fn("info", f"Detected email-link gate button ('{btn_text_low}'). Submitting email to request direct link...")
             captcha_before_submit = await detect_captcha_or_block(page)
             if captcha_before_submit:
                 shot_c = await save_screenshot(page, job_id, f"step{step}_captcha", db=resolver.db)

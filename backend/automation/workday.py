@@ -45,37 +45,44 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
                 return rect.width > 0 && rect.height > 0;
             };
 
+            const isGenericLabel = (s) => {
+                const clean = (s || '').replace(/\\s+/g, ' ').trim();
+                return !clean || /^(single line text|multi line text|enter your answer|your answer|short answer|long answer|type your answer|select an option|text)$/i.test(clean);
+            };
+
             const getLabelText = (el) => {
                 if (el.id) {
                     const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-                    if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
+                    if (lbl && !isGenericLabel(lbl.innerText)) return lbl.innerText.trim();
                 }
                 const wrapLbl = el.closest('label');
-                if (wrapLbl && wrapLbl.innerText.trim()) return wrapLbl.innerText.trim();
+                if (wrapLbl && !isGenericLabel(wrapLbl.innerText)) return wrapLbl.innerText.trim();
 
                 const ariaLbl = el.getAttribute('aria-label');
-                if (ariaLbl && ariaLbl.trim()) return ariaLbl.trim();
+                if (ariaLbl && !isGenericLabel(ariaLbl)) return ariaLbl.trim();
 
                 const labelledBy = el.getAttribute('aria-labelledby');
                 if (labelledBy) {
-                    const parts = labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText?.trim()).filter(Boolean);
+                    const parts = labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText?.trim()).filter(s => s && !isGenericLabel(s));
                     if (parts.length) return parts.join(' ');
                 }
 
-                const container = el.closest('[data-automation-id^="formField"], .field, .form-group, .application-question, fieldset, li, tr, div');
+                const container = el.closest('[data-automation-id="questionItem"], [data-automation-id^="formField"], .field, .form-group, .application-question, fieldset, li, tr, div');
                 if (container) {
-                    const heading = container.querySelector('label, legend, .label, [data-automation-id="fieldLabel"], h3, h4, p');
-                    if (heading && heading.innerText.trim() && heading !== el && !heading.contains(el)) {
+                    const heading = container.querySelector('[data-automation-id="questionTitle"], [role="heading"], label, legend, .label, [data-automation-id="fieldLabel"], h3, h4, p');
+                    if (heading && heading.innerText.trim() && heading !== el && !heading.contains(el) && !isGenericLabel(heading.innerText)) {
                         return heading.innerText.trim();
                     }
                     if (heading && heading.innerText.trim() && heading.contains(el)) {
                         const clone = heading.cloneNode(true);
                         clone.querySelectorAll('input, select, textarea, button').forEach(n => n.remove());
                         const txt = clone.innerText.trim();
-                        if (txt) return txt;
+                        if (!isGenericLabel(txt)) return txt;
                     }
                 }
-                return el.getAttribute('placeholder') || el.getAttribute('name') || el.id || '';
+                const ph = el.getAttribute('placeholder');
+                if (ph && !isGenericLabel(ph)) return ph.trim();
+                return el.getAttribute('name') || el.id || '';
             };
 
             const isRequired = (el, label) => {
@@ -90,7 +97,7 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
             let idx = 0;
             const seenRadioGroups = new Set();
 
-            const controls = document.querySelectorAll('input, textarea, select, button[aria-haspopup="listbox"], [role="combobox"], [role="checkbox"]');
+            const controls = document.querySelectorAll('input, textarea, select, button[aria-haspopup="listbox"], [role="combobox"], [role="checkbox"], [role="radio"]');
             for (const el of controls) {
                 const tag = el.tagName.toLowerCase();
                 const type = (el.getAttribute('type') || '').toLowerCase();
@@ -101,28 +108,34 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
                     const nativeCb = parent ? parent.querySelector('input[type="checkbox"]') : null;
                     if (nativeCb && isVisible(nativeCb)) continue;
                 }
+                if (role === 'radio' && tag !== 'input') {
+                    const parent = el.closest('[role="radiogroup"], [data-automation-id="questionItem"], fieldset, div');
+                    const nativeRadio = parent ? parent.querySelector('input[type="radio"]') : null;
+                    if (nativeRadio && isVisible(nativeRadio)) continue;
+                }
                 if (!isVisible(el)) continue;
                 if (tag === 'input' && ['hidden', 'submit', 'button', 'reset', 'image', 'file', 'password', 'search'].includes(type)) {
                     continue;
                 }
                 if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') continue;
 
-                // Skip navigation/action buttons that are not dropdowns or checkboxes
-                if (tag === 'button' && el.getAttribute('aria-haspopup') !== 'listbox' && role !== 'combobox' && role !== 'checkbox') {
+                // Skip navigation/action buttons that are not dropdowns, checkboxes, or radios
+                if (tag === 'button' && el.getAttribute('aria-haspopup') !== 'listbox' && role !== 'combobox' && role !== 'checkbox' && role !== 'radio') {
                     continue;
                 }
 
-                if (type === 'radio') {
-                    const groupName = el.getAttribute('name') || el.closest('fieldset, [role="radiogroup"]')?.getAttribute('aria-label') || `radio_${idx}`;
+                if (type === 'radio' || role === 'radio') {
+                    const rg = el.closest('[role="radiogroup"], [data-automation-id="questionItem"], fieldset, [data-automation-id^="formField"], .field, .form-group');
+                    const groupName = el.getAttribute('name') || rg?.getAttribute('aria-labelledby') || rg?.getAttribute('aria-label') || rg?.innerText?.slice(0, 40) || `radio_${idx}`;
                     if (seenRadioGroups.has(groupName)) continue;
                     seenRadioGroups.add(groupName);
-                    const radios = el.getAttribute('name')
+                    const radios = (type === 'radio' && el.getAttribute('name'))
                         ? Array.from(document.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.getAttribute('name'))}"]`))
-                        : [el];
-                    const container = el.closest('fieldset, [role="radiogroup"], [data-automation-id^="formField"], .field, .form-group') || el.parentElement;
+                        : Array.from((rg || el.parentElement).querySelectorAll('input[type="radio"], [role="radio"]'));
+                    const container = rg || el.parentElement;
                     let qLabel = '';
                     if (container) {
-                        const qNode = container.querySelector('legend, .label, p, h3, h4, label:not(:has(input))');
+                        const qNode = container.querySelector('[data-automation-id="questionTitle"], [role="heading"], legend, .label, p, h3, h4, label:not(:has(input))');
                         if (qNode) qLabel = qNode.innerText.trim();
                     }
                     if (!qLabel) qLabel = groupName;
@@ -131,9 +144,9 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
                     const fid = `aa_field_${idx++}`;
                     radios.forEach((r, rIdx) => {
                         r.setAttribute('data-autoapply-group', fid);
-                        const rLbl = getLabelText(r) || r.value || `Option ${rIdx + 1}`;
+                        const rLbl = (r.innerText || getLabelText(r) || r.value || `Option ${rIdx + 1}`).replace(/\\s+/g, ' ').trim();
                         options.push(rLbl.replace(/\\*$/, '').trim());
-                        if (r.checked) checkedVal = rLbl;
+                        if (r.checked || r.getAttribute('aria-checked') === 'true') checkedVal = rLbl;
                     });
                     results.push({
                         field_id: fid,
@@ -255,13 +268,14 @@ async def _fill_control(
 
     try:
         if ftype == "radio":
-            radios = page.locator(f'input[type="radio"][data-autoapply-group="{fid}"]')
+            radios = page.locator(f'[data-autoapply-group="{fid}"]')
             r_count = await radios.count()
             target_low = value.strip().lower()
             for i in range(r_count):
                 r = radios.nth(i)
                 r_text = await r.evaluate(
                     """(el) => {
+                        if (el.innerText && el.innerText.trim()) return el.innerText.trim();
                         if (el.id) {
                             const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
                             if (l) return l.innerText.trim();
@@ -272,7 +286,11 @@ async def _fill_control(
                 )
                 r_low = r_text.lower()
                 if r_low == target_low or target_low in r_low or r_low in target_low:
-                    await r.check(force=True)
+                    tag_name = await r.evaluate("el => el.tagName.toLowerCase()")
+                    if tag_name == "input":
+                        await r.check(force=True)
+                    else:
+                        await r.click()
                     return True
             return False
 
@@ -568,32 +586,64 @@ async def _collect_validation_errors(page: Page) -> str:
     ) or ""
 
 
+async def _check_email_link_gate(page: Page) -> bool:
+    text = (await page.evaluate("() => (document.body?.innerText || '').toLowerCase()")) or ""
+    markers = [
+        "check your inbox",
+        "your application link is on its way",
+        "check your email",
+        "magic link",
+        "sent you an email",
+        "expires in 24 hours",
+        "verify your email to continue",
+    ]
+    return any(m in text for m in markers)
+
+
 async def verify_submission_outcome(
     page: Page,
     pre_submit_url: str,
 ) -> tuple[str, str]:
-    """Return ('confirmed', msg), ('validation_error', msg), or ('still_on_form', msg)."""
-    for _ in range(4):
+    """Return ('confirmed', msg), ('email_link_sent', msg), ('captcha', msg), ('validation_error', msg), or ('still_on_form', msg)."""
+    for _ in range(5):
+        if await _check_email_link_gate(page):
+            return (
+                "email_link_sent",
+                "This portal emailed an application link ('Check your inbox'). Open the link in your email and paste that direct URL into AutoApply.",
+            )
         if await _check_confirmation(page):
             return "confirmed", "Application submission confirmed."
-        await page.wait_for_timeout(800)
+        captcha_msg = await detect_captcha_or_block(page)
+        if captcha_msg:
+            return "captcha", captcha_msg
+        await page.wait_for_timeout(850)
+
+    captcha_final = await detect_captcha_or_block(page)
+    if captcha_final:
+        return "captcha", captcha_final
 
     err_msg = await _collect_validation_errors(page)
     if err_msg:
         return "validation_error", f"Submission blocked by validation error: {err_msg}"
 
-    still_has_submit = await page.evaluate(
+    still_has_form = await page.evaluate(
         """() => {
-            const btns = Array.from(document.querySelectorAll('button[type="submit"], input[type="submit"], button[data-automation-id="bottom-navigation-next-button"]'));
-            return btns.some(el => {
+            const isVis = (el) => {
                 const s = window.getComputedStyle(el);
                 const r = el.getBoundingClientRect();
+                return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+            };
+            const btns = Array.from(document.querySelectorAll('button[type="submit"], input[type="submit"], button[data-automation-id="bottom-navigation-next-button"]'));
+            const submitVisible = btns.some(el => {
+                if (!isVis(el)) return false;
                 const txt = (el.innerText || el.value || '').toLowerCase();
-                return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0 && txt.includes('submit');
+                return /submit|send|apply|finish|confirm/.test(txt);
             });
+            const inputsVisible = Array.from(document.querySelectorAll('input[type="email"], input[type="file"], input[name*="email" i], input[name*="name" i]')).some(isVis);
+            return submitVisible || inputsVisible;
         }"""
     )
-    if page.url == pre_submit_url and still_has_submit:
+    if page.url == pre_submit_url and still_has_form:
         return (
             "still_on_form",
             "Clicked Submit, but the application form remained open without confirmation. Check the snapshot or Remote Browser View.",

@@ -490,6 +490,97 @@ async def test_generic_portal_autosubmit_and_captcha_pause(
         assert outcome_val_err.status == JobStatus.WAITING_USER
         assert "validation error" in outcome_val_err.pause_reason.lower()
 
+        # 7. Delayed hCaptcha popup after clicking 'Send' pauses in WAITING_USER
+        page7 = await browser.new_page()
+        await page7.set_content(
+            """<!DOCTYPE html><html><body>
+              <form onsubmit="event.preventDefault(); setTimeout(() => { const f = document.createElement('iframe'); f.src='https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html#frame=challenge'; f.style.width='320px'; f.style.height='400px'; document.body.appendChild(f); }, 400);">
+                <label for="fn7">Full name *</label><input id="fn7" type="text" required />
+                <button type="submit">Send</button>
+              </form>
+            </body></html>"""
+        )
+        outcome_hcap = await run_generic_ats_flow(
+            page=page7,
+            job_id="hcap1",
+            profile=profile,
+            resolver=resolver,
+            resume_pdf_path=pdf_path,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _lvl, _m: None,
+        )
+        assert outcome_hcap.status == JobStatus.WAITING_USER
+        assert "captcha" in outcome_hcap.pause_reason.lower()
+
+        # 8. Magic email link gate ('Check your inbox') does NOT falsely mark SUBMITTED
+        page8 = await browser.new_page()
+        await page8.set_content(
+            """<!DOCTYPE html><html><body>
+              <form onsubmit="event.preventDefault(); document.body.innerHTML='<h2>Check your inbox</h2><p>Your application link is on its way. It expires in 24 hours.</p>';">
+                <label for="em8">Your email address *</label><input id="em8" type="email" required />
+                <button type="submit">Send me the link</button>
+              </form>
+            </body></html>"""
+        )
+        outcome_mail = await run_generic_ats_flow(
+            page=page8,
+            job_id="mail1",
+            profile=profile,
+            resolver=resolver,
+            resume_pdf_path=pdf_path,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _lvl, _m: None,
+        )
+        assert outcome_mail.status == JobStatus.WAITING_USER
+        assert "inbox" in outcome_mail.pause_reason.lower()
+
+        # 9. MS Forms generic aria-label ('Single line text'), hyphenated title ('Back-end Engineer'), and ARIA radiogroup
+        page9 = await browser.new_page()
+        await page9.set_content(
+            """<!DOCTYPE html><html><head><title>Back-end Engineer</title></head><body>
+              <div data-automation-id="formTitle">Back-end Engineer</div>
+              <form onsubmit="event.preventDefault(); document.body.innerHTML='<p>Thank you for applying!</p>';">
+                <div data-automation-id="questionItem">
+                  <span data-automation-id="questionTitle">1. First and Last Name *</span>
+                  <input type="text" aria-label="Single line text" required />
+                </div>
+                <div data-automation-id="questionItem">
+                  <span data-automation-id="questionTitle">2. Mobile Number *</span>
+                  <input type="text" aria-label="Single line text" required />
+                </div>
+                <div data-automation-id="questionItem">
+                  <span data-automation-id="questionTitle">3. Email ID *</span>
+                  <textarea aria-label="Multi Line Text" required></textarea>
+                </div>
+                <div data-automation-id="questionItem">
+                  <span data-automation-id="questionTitle">4. Highest level of education *</span>
+                  <div role="radiogroup">
+                    <div role="radio" aria-checked="false" onclick="this.setAttribute('aria-checked','true')">Diploma</div>
+                    <div role="radio" aria-checked="false" onclick="this.setAttribute('aria-checked','true')">Bachelor's Degree</div>
+                  </div>
+                </div>
+                <button type="submit">Submit</button>
+              </form>
+            </body></html>"""
+        )
+        ms_title, _, _, _ = await extract_job_details(page9, page9.url)
+        assert ms_title == "Back-end Engineer"
+        outcome_ms = await run_generic_ats_flow(
+            page=page9,
+            job_id="ms1",
+            profile=profile,
+            resolver=resolver,
+            resume_pdf_path=pdf_path,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _lvl, _m: None,
+        )
+        assert outcome_ms.status == JobStatus.SUBMITTED
+        assert outcome_ms.filled_summary.get("1. First and Last Name") == "Maya Lin"
+        assert outcome_ms.filled_summary.get("3. Email ID") == "maya.lin@example.com"
+
         await browser.close()
 
 
