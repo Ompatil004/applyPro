@@ -405,6 +405,39 @@ async def test_generic_portal_autosubmit_and_captcha_pause(
         assert outcome_inv.status == JobStatus.SUBMITTED
         assert outcome_inv.filled_summary.get("Full name") == "Maya Lin"
 
+        # 4. Cookie banner dismissal + Radix-style checkbox toggling
+        page4 = await browser.new_page()
+        await page4.set_content(
+            """<!DOCTYPE html><html><body>
+              <div role="dialog" style="position:fixed;right:10px;bottom:10px;background:#fff;border:1px solid #ccc;padding:12px;">
+                <p>Cookies agreement</p>
+                <button type="button" onclick="this.parentElement.remove()">Agree to necessary</button>
+              </div>
+              <form onsubmit="event.preventDefault(); if (!document.getElementById('agree').checked) return; document.body.innerHTML='<p>Thank you for applying!</p>';">
+                <label for="fn2">Full name *</label><input id="fn2" type="text" required />
+                <label for="em2">Email *</label><input id="em2" type="email" required />
+                <div>
+                  <button type="button" role="checkbox" aria-checked="false" onclick="const cb=document.getElementById('agree'); cb.checked=!cb.checked; this.setAttribute('aria-checked', String(cb.checked));">Toggle</button>
+                  <label id="lbl-agree">I agree to the Privacy Policy *</label>
+                  <input id="agree" type="checkbox" aria-labelledby="lbl-agree" style="opacity:0;width:14px;height:14px;" onclick="event.preventDefault();" required />
+                </div>
+                <button type="submit">Submit</button>
+              </form>
+            </body></html>"""
+        )
+        outcome_radix = await run_generic_ats_flow(
+            page=page4,
+            job_id="rad1",
+            profile=profile,
+            resolver=resolver,
+            resume_pdf_path=pdf_path,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _lvl, _m: None,
+        )
+        assert outcome_radix.status == JobStatus.SUBMITTED
+        assert outcome_radix.filled_summary.get("I agree to the Privacy Policy") == "true"
+
         await browser.close()
 
 

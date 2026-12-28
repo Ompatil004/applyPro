@@ -7,7 +7,13 @@ from typing import Any, Callable, Optional
 
 from playwright.async_api import Page
 
-from backend.automation.base import FieldResolver, find_first_visible, save_screenshot, try_click_apply_button
+from backend.automation.base import (
+    FieldResolver,
+    dismiss_cookie_banners,
+    find_first_visible,
+    save_screenshot,
+    try_click_apply_button,
+)
 from backend.automation.detector import detect_captcha_or_block, detect_login_wall, has_blocking_interstitial
 from backend.models import JobStatus, MasterProfile, PendingQuestion
 
@@ -82,18 +88,25 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
             let idx = 0;
             const seenRadioGroups = new Set();
 
-            const controls = document.querySelectorAll('input, textarea, select, button[aria-haspopup="listbox"], [role="combobox"]');
+            const controls = document.querySelectorAll('input, textarea, select, button[aria-haspopup="listbox"], [role="combobox"], [role="checkbox"]');
             for (const el of controls) {
-                if (!isVisible(el)) continue;
                 const tag = el.tagName.toLowerCase();
                 const type = (el.getAttribute('type') || '').toLowerCase();
+                const role = (el.getAttribute('role') || '').toLowerCase();
+                if (role === 'checkbox' && tag !== 'input') {
+                    // Skip Radix [role="checkbox"] only if a visible native checkbox exists in the same container
+                    const parent = el.closest('[data-automation-id^="formField"], .field, .form-group, div');
+                    const nativeCb = parent ? parent.querySelector('input[type="checkbox"]') : null;
+                    if (nativeCb && isVisible(nativeCb)) continue;
+                }
+                if (!isVisible(el)) continue;
                 if (tag === 'input' && ['hidden', 'submit', 'button', 'reset', 'image', 'file', 'password', 'search'].includes(type)) {
                     continue;
                 }
-                if (el.disabled || el.readOnly) continue;
+                if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') continue;
 
-                // Skip navigation/action buttons that are not dropdowns
-                if (tag === 'button' && el.getAttribute('aria-haspopup') !== 'listbox' && el.getAttribute('role') !== 'combobox') {
+                // Skip navigation/action buttons that are not dropdowns or checkboxes
+                if (tag === 'button' && el.getAttribute('aria-haspopup') !== 'listbox' && role !== 'combobox' && role !== 'checkbox') {
                     continue;
                 }
 
@@ -149,9 +162,9 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
                         .filter(t => t && !/^select|^choose|^--/i.test(t));
                     const selOpt = el.options[el.selectedIndex];
                     currentVal = selOpt && !/^select|^choose|^--/i.test(selOpt.text) ? selOpt.text.trim() : '';
-                } else if (type === 'checkbox') {
+                } else if (type === 'checkbox' || el.getAttribute('role') === 'checkbox') {
                     fieldType = 'checkbox';
-                    currentVal = el.checked ? 'true' : '';
+                    currentVal = (el.checked || el.getAttribute('aria-checked') === 'true') ? 'true' : '';
                 } else if (tag === 'button' || el.getAttribute('role') === 'combobox') {
                     fieldType = 'listbox';
                     currentVal = (el.innerText || el.value || '').trim();
@@ -257,9 +270,77 @@ async def _fill_control(
             loc = page.locator(f'[data-autoapply-id="{fid}"]').first
         if ftype == "checkbox":
             should_check = value.strip().lower() in {"true", "yes", "1", "checked"}
-            if should_check:
-                await loc.check(force=True)
-            return True
+            is_checked_js = "(el) => Boolean(el.checked || el.getAttribute('aria-checked') === 'true')"
+            currently_checked = bool(await loc.evaluate(is_checked_js))
+            if currently_checked == should_check:
+                return True
+
+            # Strategy 1: Standard Playwright check/uncheck (for native checkboxes)
+            try:
+                tag_name = await loc.evaluate("el => el.tagName.toLowerCase()")
+                if tag_name == "input":
+                    if should_check:
+                        await loc.check(timeout=1500)
+                    else:
+                        await loc.uncheck(timeout=1500)
+                    if bool(await loc.evaluate(is_checked_js)) == should_check:
+                        return True
+            except Exception:
+                pass
+
+            # Strategy 2: Click associated label, aria-labelledby element, or sibling Radix [role="checkbox"]
+            clicked_proxy = await loc.evaluate(
+                """(el) => {
+                    const tryClick = (node) => {
+                        if (!node) return false;
+                        const r = node.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) {
+                            node.click();
+                            return true;
+                        }
+                        return false;
+                    };
+                    const container = el.closest('[data-automation-id^="formField"], .field, .form-group, label, div');
+                    const radixBtn = container ? container.querySelector('[role="checkbox"]') : null;
+                    if (radixBtn && radixBtn !== el && tryClick(radixBtn)) return true;
+
+                    const labelledBy = el.getAttribute('aria-labelledby');
+                    if (labelledBy) {
+                        for (const id of labelledBy.split(/\\s+/)) {
+                            if (tryClick(document.getElementById(id))) return true;
+                        }
+                    }
+                    if (el.id) {
+                        const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                        if (tryClick(lbl)) return true;
+                    }
+                    const wrapLbl = el.closest('label');
+                    if (tryClick(wrapLbl)) return true;
+                    return false;
+                }"""
+            )
+            if clicked_proxy:
+                await page.wait_for_timeout(200)
+                if bool(await loc.evaluate(is_checked_js)) == should_check:
+                    return True
+
+            # Strategy 3: Direct element click / Space key fallback
+            for method in ("click", "space"):
+                try:
+                    await loc.scroll_into_view_if_needed()
+                    if method == "click":
+                        await loc.click(force=True, timeout=1500)
+                    else:
+                        await loc.focus()
+                        await page.keyboard.press("Space")
+                    await page.wait_for_timeout(200)
+                    if bool(await loc.evaluate(is_checked_js)) == should_check:
+                        return True
+                except Exception:
+                    continue
+
+            log_fn("warning", f"Could not toggle checkbox '{label}' cleanly.")
+            return False
 
         if ftype == "select":
             options = await loc.evaluate(
@@ -460,6 +541,7 @@ async def run_workday_flow(
             step_hdr = f"Step {step}"
         log_fn("info", f"Processing Workday section: {step_hdr.strip()}")
 
+        await dismiss_cookie_banners(page)
         await _upload_resume_if_present(page, resume_pdf_path, log_fn)
         await _fill_workday_experience_and_education(page, profile, log_fn)
 

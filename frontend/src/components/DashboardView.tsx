@@ -49,6 +49,7 @@ export function DashboardView({
   const [autoSubmit, setAutoSubmit] = useState(true);
   const [tailorResume, setTailorResume] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [resuming, setResuming] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [filter, setFilter] = useState<FilterTab>("all");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -179,8 +180,9 @@ export function DashboardView({
   }
 
   async function handleResumeSelected(autoSubmitAfter?: boolean) {
-    if (!selectedJob) return;
+    if (!selectedJob || resuming) return;
     setErrorMsg("");
+    setResuming(true);
     try {
       await api.resumeJob(selectedJob.id, {
         answers,
@@ -190,6 +192,8 @@ export function DashboardView({
       await onRefreshJobs();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to resume job.");
+    } finally {
+      setResuming(false);
     }
   }
 
@@ -497,12 +501,12 @@ export function DashboardView({
 
                   <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
                     {selectedJob.status === "READY_TO_SUBMIT" ? (
-                      <button className="btn btn-success" onClick={() => void handleResumeSelected(true)}>
-                        <CheckCircle2 size={16} /> Confirm & Submit Now
+                      <button className="btn btn-success" disabled={resuming} onClick={() => void handleResumeSelected(true)}>
+                        <CheckCircle2 size={16} /> {resuming ? "Submitting..." : "Confirm & Submit Now"}
                       </button>
                     ) : (
-                      <button className="btn btn-primary" onClick={() => void handleResumeSelected()}>
-                        <Play size={16} /> Resume Automation
+                      <button className="btn btn-primary" disabled={resuming} onClick={() => void handleResumeSelected()}>
+                        <Play size={16} /> {resuming ? "Resuming..." : "Resume Automation"}
                       </button>
                     )}
                     {remoteHasSession && (

@@ -391,6 +391,43 @@ async def find_first_visible(page: Page, selector: str) -> Optional[Any]:
     return None
 
 
+async def dismiss_cookie_banners(page: Page) -> None:
+    """Dismiss visible cookie consent overlays so they do not cover form checkboxes or Submit buttons."""
+    button_labels = [
+        "Agree to necessary",
+        "Accept necessary",
+        "Necessary only",
+        "Reject non-essential",
+        "Reject all",
+        "Decline",
+        "Accept all",
+        "Agree to all",
+        "Accept cookies",
+        "Got it",
+    ]
+    containers = [
+        '[role="dialog"]:has-text("Cookies")',
+        '[role="dialog"]:has-text("Cookie")',
+        '[aria-label*="cookie" i]',
+        '[id*="cookie" i]',
+        '[class*="cookie" i]',
+        '[data-testid*="cookie" i]',
+    ]
+    for container_sel in containers:
+        try:
+            container = await find_first_visible(page, container_sel)
+            if container is None:
+                continue
+            for label in button_labels:
+                btn = container.locator(f'button:has-text("{label}")').first
+                if await btn.is_visible(timeout=150):
+                    await btn.click()
+                    await page.wait_for_timeout(350)
+                    return
+        except Exception:
+            continue
+
+
 async def try_click_apply_button(page: Page, log_fn: Callable[[str, str], None]) -> bool:
     """If the page shows a job listing instead of the form, click Apply / Apply Manually."""
     # Check if a form is already visible

@@ -6,7 +6,13 @@ from typing import Any, Callable, Optional
 
 from playwright.async_api import Page
 
-from backend.automation.base import FieldResolver, find_first_visible, save_screenshot, try_click_apply_button
+from backend.automation.base import (
+    FieldResolver,
+    dismiss_cookie_banners,
+    find_first_visible,
+    save_screenshot,
+    try_click_apply_button,
+)
 from backend.automation.detector import detect_captcha_or_block, detect_login_wall, has_blocking_interstitial
 from backend.automation.workday import (
     AutomationOutcome,
@@ -105,6 +111,7 @@ async def run_generic_ats_flow(
                 screenshot_path=shot,
             )
 
+        await dismiss_cookie_banners(page)
         await _upload_resume_if_present(page, resume_pdf_path, log_fn)
         fields = await _scan_form_fields(page)
 

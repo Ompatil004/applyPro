@@ -400,7 +400,9 @@ class AutomationManager:
             if not clean_val:
                 continue
             pq = pending_by_id.get(key)
-            question_text = pq.label if pq else key
+            question_text = (pq.label if pq else key).strip()
+            if not question_text or re.fullmatch(r"aa_field_\d+", question_text):
+                continue
             self.db.upsert_qa(
                 QAEntry(
                     question_pattern=question_text,
