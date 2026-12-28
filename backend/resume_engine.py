@@ -5,14 +5,14 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from docx import Document as DocxDocument
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from playwright.async_api import async_playwright
 from pypdf import PdfReader
 
-from backend.config import TEMPLATES_DIR
+from backend.config import TEMPLATES_DIR, is_cloud_mode
 from backend.llm_client import LLMClient
 from backend.models import (
     CertificationEntry,
@@ -558,18 +558,39 @@ async def generate_resume_pdf(
     html_content: str,
     output_path: Path,
     use_system_chrome: bool = True,
+    browser_context: Optional[Any] = None,
 ) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if browser_context is not None:
+        pdf_page = await browser_context.new_page()
+        try:
+            await pdf_page.set_content(html_content, wait_until="load")
+            await pdf_page.pdf(
+                path=str(output_path),
+                format="Letter",
+                print_background=True,
+                margin={"top": "0.45in", "bottom": "0.45in", "left": "0.5in", "right": "0.5in"},
+            )
+            return output_path
+        finally:
+            await pdf_page.close()
+
     chrome_exists = os.path.exists(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    container_args = (
+        ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+        if (is_cloud_mode() or os.name != "nt")
+        else []
+    )
 
     async with async_playwright() as p:
-        launch_kwargs = {"headless": True}
-        if use_system_chrome and chrome_exists:
+        launch_kwargs: dict[str, Any] = {"headless": True, "args": container_args}
+        if use_system_chrome and chrome_exists and not is_cloud_mode():
             launch_kwargs["channel"] = "chrome"
         try:
             browser = await p.chromium.launch(**launch_kwargs)
         except Exception:
-            browser = await p.chromium.launch(headless=True)
+            browser = await p.chromium.launch(headless=True, args=container_args)
         try:
             page = await browser.new_page()
             await page.set_content(html_content, wait_until="load")

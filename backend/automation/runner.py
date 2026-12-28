@@ -115,7 +115,13 @@ class AutomationManager:
 
         args = ["--disable-blink-features=AutomationControlled"]
         if is_cloud_mode() or os.name != "nt":
-            args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+            args.extend([
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-extensions",
+                "--disable-background-networking",
+            ])
 
         launch_kwargs: dict[str, Any] = {
             "user_data_dir": str(BROWSER_PROFILE_DIR),
@@ -288,7 +294,12 @@ class AutomationManager:
 
                 json_path.write_text(tailored.model_dump_json(indent=2), encoding="utf-8")
                 html_resume = render_resume_html(profile, tailored)
-                await generate_resume_pdf(html_resume, pdf_path, use_system_chrome=settings.use_system_chrome)
+                await generate_resume_pdf(
+                    html_resume,
+                    pdf_path,
+                    use_system_chrome=settings.use_system_chrome,
+                    browser_context=context if is_cloud_mode() else None,
+                )
                 save_tailored_docx(profile, tailored, docx_path)
 
                 job = self.db.get_job(job_id) or job
@@ -370,6 +381,8 @@ class AutomationManager:
                     await page.close()
                 except Exception:
                     pass
+                if is_cloud_mode() and not self._paused_pages and self._queue.empty():
+                    await self._close_browser_context()
 
     def save_resume_answers_to_qa_bank(
         self,

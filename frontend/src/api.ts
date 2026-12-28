@@ -53,6 +53,13 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(profile),
     }),
+  exportBackup: () => request<{ version: number; profile: MasterProfile; qa_bank: QAEntry[] }>("/api/backup"),
+  restoreBackup: (backup: unknown) =>
+    request<{ restored: boolean; qa_restored: number; profile: MasterProfile }>("/api/backup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(backup),
+    }),
   uploadResume: async (file: File): Promise<MasterProfile> => {
     const form = new FormData();
     form.append("file", file);

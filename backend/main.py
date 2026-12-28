@@ -212,6 +212,29 @@ async def update_profile(profile: MasterProfile) -> MasterProfile:
     return db.save_profile(profile)
 
 
+@app.get("/api/backup")
+async def export_backup() -> dict[str, object]:
+    return {
+        "version": 1,
+        "profile": db.get_profile().model_dump(),
+        "qa_bank": [q.model_dump() for q in db.list_qa()],
+    }
+
+
+@app.post("/api/backup")
+async def restore_backup(payload: dict[str, object]) -> dict[str, object]:
+    if "profile" in payload and isinstance(payload["profile"], dict):
+        prof = MasterProfile.model_validate(payload["profile"])
+        db.save_profile(prof)
+    qa_count = 0
+    if "qa_bank" in payload and isinstance(payload["qa_bank"], list):
+        for item in payload["qa_bank"]:
+            if isinstance(item, dict) and item.get("question_pattern") and item.get("answer"):
+                db.upsert_qa(QAEntry.model_validate(item))
+                qa_count += 1
+    return {"restored": True, "qa_restored": qa_count, "profile": db.get_profile().model_dump()}
+
+
 @app.post("/api/profile/upload-resume", response_model=MasterProfile)
 async def upload_base_resume(file: UploadFile = File(...)) -> MasterProfile:
     if not file.filename:

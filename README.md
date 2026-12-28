@@ -16,10 +16,11 @@ AutoApply gives you a single web app link you can open on your **laptop, tablet,
 
 All cloud deployment files are included: [Dockerfile](Dockerfile), [docker-compose.yml](docker-compose.yml), [render.yaml](render.yaml), and [railway.toml](railway.toml).
 
-### A. Deploy on Render (Docker + Persistent Disk)
-1. Push this repository to GitHub/GitLab.
-2. In Render, choose **New → Blueprint** and select this repo ([render.yaml](render.yaml) sets `AUTOAPPLY_CLOUD_MODE=true`, mounts `/data` for your SQLite DB/resumes/browser cookies, and prompts you for `AUTOAPPLY_ACCESS_PIN`).
-3. Once deployed, open your `https://<your-app>.onrender.com` link on your laptop or phone, enter your PIN, and click **Open on Phone** for the scannable QR code.
+### A. Deploy on Render (Free Tier Blueprint)
+1. Push this repository to GitHub (`Ompatil004/applyPro`).
+2. In Render, choose **New → Blueprint** and select this repo ([render.yaml](render.yaml) uses `plan: free`, `AUTOAPPLY_CLOUD_MODE=true`, `AUTOAPPLY_DATA_DIR=/tmp/autoapply_data`, and prompts you for `AUTOAPPLY_ACCESS_PIN`).
+3. Once deployed, open your `https://<your-app>.onrender.com` link on your laptop or phone, unlock with your PIN, and click **Open on Phone** for the QR code.
+4. *Free-tier tip*: Because Render Free resets `/tmp` whenever the instance sleeps or redeploys, use **Master Profile → Export Backup** / **Restore Backup** to save and reload your profile + Q&A bank in one click (or switch `render.yaml` to `plan: starter` with the commented `disk:` block for permanent storage).
 
 ### B. Deploy on Railway / Any Docker Host / VPS
 ```bash

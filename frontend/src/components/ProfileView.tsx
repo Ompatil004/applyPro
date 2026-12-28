@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Plus, Save, Trash2, Upload } from "lucide-react";
+import { Download, Plus, Save, Trash2, Upload } from "lucide-react";
 import { api } from "../api";
 import type { MasterProfile } from "../types";
 
@@ -141,6 +141,41 @@ export function ProfileView({ profile, onSaved }: Props) {
     }
   }
 
+  async function handleExportBackup() {
+    setStatusMsg("");
+    try {
+      const backup = await api.exportBackup();
+      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "autoapply-profile-backup.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      setStatusMsg("Downloaded profile & Q&A backup JSON.");
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "Backup export failed.");
+    }
+  }
+
+  async function handleRestoreBackup(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setStatusMsg("");
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await api.restoreBackup(parsed);
+      setDraft(res.profile);
+      onSaved(res.profile);
+      setStatusMsg(`Restored Master Profile and ${res.qa_restored} Q&A answer(s).`);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "Invalid backup JSON file.");
+    } finally {
+      e.target.value = "";
+    }
+  }
+
   const updatePersonal = (key: keyof MasterProfile["personal"], val: string) => {
     setDraft({ ...draft, personal: { ...draft.personal, [key]: val } });
   };
@@ -161,10 +196,24 @@ export function ProfileView({ profile, onSaved }: Props) {
             Source of truth for all applications. Tailored resumes only reframe verified experience from this profile.
           </p>
         </div>
-        <button className="btn btn-primary" onClick={() => void handleSave()} disabled={saving}>
-          <Save size={16} />
-          {saving ? "Saving..." : "Save Profile"}
-        </button>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button className="btn btn-secondary btn-sm" type="button" onClick={() => void handleExportBackup()}>
+            <Download size={14} /> Export Backup
+          </button>
+          <label className="btn btn-secondary btn-sm" style={{ cursor: "pointer" }}>
+            <Upload size={14} /> Restore Backup
+            <input
+              type="file"
+              accept=".json"
+              style={{ display: "none" }}
+              onChange={(e) => void handleRestoreBackup(e)}
+            />
+          </label>
+          <button className="btn btn-primary" onClick={() => void handleSave()} disabled={saving}>
+            <Save size={16} />
+            {saving ? "Saving..." : "Save Profile"}
+          </button>
+        </div>
       </div>
 
       {statusMsg && <div className="alert alert-info">{statusMsg}</div>}

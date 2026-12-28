@@ -551,3 +551,18 @@ def test_fastapi_api_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         b_status = client.get("/api/jobs/nonexistent/browser/status")
         assert b_status.status_code == 200
         assert b_status.json()["has_live_session"] is False
+
+        # Backup export & restore
+        client.post(
+            "/api/qa",
+            json={"question_pattern": "Notice period?", "answer": "2 weeks", "category": "custom"},
+        )
+        bak = client.get("/api/backup")
+        assert bak.status_code == 200
+        bak_data = bak.json()
+        assert bak_data["profile"]["personal"]["email"] == "maya.lin@example.com"
+        assert len(bak_data["qa_bank"]) >= 1
+
+        restored = client.post("/api/backup", json=bak_data)
+        assert restored.status_code == 200
+        assert restored.json()["restored"] is True

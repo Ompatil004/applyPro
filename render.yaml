@@ -2,16 +2,19 @@ services:
   - type: web
     name: autoapply
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /api/health
     envVars:
       - key: AUTOAPPLY_CLOUD_MODE
         value: "true"
       - key: AUTOAPPLY_DATA_DIR
-        value: /data
+        value: /tmp/autoapply_data
       - key: AUTOAPPLY_ACCESS_PIN
         sync: false
-    disk:
-      name: autoapply-data
-      mountPath: /data
-      sizeGB: 2
+    # To persist profiles/resumes/cookies across redeploys on a paid Starter plan:
+    # 1. Change plan: free -> plan: starter and AUTOAPPLY_DATA_DIR -> /data
+    # 2. Uncomment the disk block below:
+    # disk:
+    #   name: autoapply-data
+    #   mountPath: /data
+    #   sizeGB: 2
