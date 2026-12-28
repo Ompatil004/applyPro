@@ -536,32 +536,49 @@ async def test_generic_portal_autosubmit_and_captcha_pause(
         assert outcome_mail.status == JobStatus.WAITING_USER
         assert "inbox" in outcome_mail.pause_reason.lower()
 
-        # 9. MS Forms generic aria-label ('Single line text'), hyphenated title ('Back-end Engineer'), and ARIA radiogroup
+        # 9. MS Forms realistic DOM: aria-labelledby + QuestionInfo ('Single line text.'), opacity:0 radios in choiceItem, optional 'Other answer', and 'Your response was submitted.'
         page9 = await browser.new_page()
         await page9.set_content(
             """<!DOCTYPE html><html><head><title>Back-end Engineer</title></head><body>
               <div data-automation-id="formTitle">Back-end Engineer</div>
-              <form onsubmit="event.preventDefault(); document.body.innerHTML='<p>Thank you for applying!</p>';">
+              <form onsubmit="event.preventDefault(); document.body.innerHTML='<p>Your response was submitted.</p>';">
                 <div data-automation-id="questionItem">
-                  <span data-automation-id="questionTitle">1. First and Last Name *</span>
-                  <input type="text" aria-label="Single line text" required />
+                  <span id="q1" data-automation-id="questionTitle">1. First and Last Name</span>
+                  <span id="qi1" style="display:none">Single line text.</span>
+                  <span data-automation-id="requiredStar" aria-label="Required to answer"></span>
+                  <input type="text" aria-label="Single line text" aria-labelledby="q1 qi1" required />
                 </div>
                 <div data-automation-id="questionItem">
-                  <span data-automation-id="questionTitle">2. Mobile Number *</span>
-                  <input type="text" aria-label="Single line text" required />
+                  <span id="q2" data-automation-id="questionTitle">2. Mobile Number</span>
+                  <span id="qi2" style="display:none">Single line text.</span>
+                  <input type="text" aria-label="Single line text" aria-labelledby="q2 qi2" required />
                 </div>
                 <div data-automation-id="questionItem">
-                  <span data-automation-id="questionTitle">3. Email ID *</span>
-                  <textarea aria-label="Multi Line Text" required></textarea>
+                  <span id="q3" data-automation-id="questionTitle">3. Email ID</span>
+                  <span id="qi3" style="display:none">Multi Line Text.</span>
+                  <textarea aria-label="Multi Line Text" aria-labelledby="q3 qi3" required></textarea>
                 </div>
                 <div data-automation-id="questionItem">
-                  <span data-automation-id="questionTitle">4. Highest level of education *</span>
+                  <span id="q4" data-automation-id="questionTitle">4. What is the highest level of education you’ve completed?</span>
+                  <span data-automation-id="requiredStar" aria-label="Required to answer"></span>
                   <div role="radiogroup">
-                    <div role="radio" aria-checked="false" onclick="this.setAttribute('aria-checked','true')">Diploma</div>
-                    <div role="radio" aria-checked="false" onclick="this.setAttribute('aria-checked','true')">Bachelor's Degree</div>
+                    <div data-automation-id="choiceItem" style="display:block;width:200px;height:28px;">
+                      <span id="opt1">Diploma</span>
+                      <input type="radio" name="rg4" role="radio" aria-labelledby="opt1" style="opacity:0;width:24px;height:24px;" />
+                    </div>
+                    <div data-automation-id="choiceItem" style="display:block;width:200px;height:28px;">
+                      <span id="opt2">B Tech/BE</span>
+                      <input type="radio" name="rg4" role="radio" aria-labelledby="opt2" style="opacity:0;width:24px;height:24px;" />
+                    </div>
+                    <div data-automation-id="choiceItem" style="display:block;width:200px;height:28px;">
+                      <span id="opt3">M Tech</span>
+                      <input type="radio" name="rg4" role="radio" aria-labelledby="opt3" style="opacity:0;width:24px;height:24px;" />
+                    </div>
+                    <input type="radio" name="rg4" role="radio" aria-label="Other answer" style="opacity:0;width:24px;height:24px;" />
+                    <input type="text" aria-label="Other answer" />
                   </div>
                 </div>
-                <button type="submit">Submit</button>
+                <button data-automation-id="submitButton" type="submit">Submit</button>
               </form>
             </body></html>"""
         )
@@ -580,6 +597,7 @@ async def test_generic_portal_autosubmit_and_captcha_pause(
         assert outcome_ms.status == JobStatus.SUBMITTED
         assert outcome_ms.filled_summary.get("1. First and Last Name") == "Maya Lin"
         assert outcome_ms.filled_summary.get("3. Email ID") == "maya.lin@example.com"
+        assert outcome_ms.filled_summary.get("4. What is the highest level of education you’ve completed?") == "B Tech/BE"
 
         await browser.close()
 

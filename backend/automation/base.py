@@ -116,15 +116,33 @@ class FieldResolver:
         if " how did you hear " in q or " referral source " in q or " source " == norm_label:
             return ResolvedField(self._match_option(d.how_did_you_hear, options), 0.88, "defaults")
         if " notice period " in q:
-            return ResolvedField(d.notice_period, 0.88 if d.notice_period else 0.0, "defaults")
+            return ResolvedField(self._match_option(d.notice_period, options), 0.88 if d.notice_period else 0.0, "defaults")
         if " start date " in q or " earliest start " in q or " available to start " in q:
             return ResolvedField(d.earliest_start_date or d.notice_period, 0.84 if (d.earliest_start_date or d.notice_period) else 0.0, "defaults")
-        if any(tok in q for tok in (" salary ", " compensation ", " pay expectation ", " desired pay ")):
-            return ResolvedField(d.desired_salary, 0.88 if d.desired_salary else 0.0, "defaults")
-        if " years of experience " in q or " how many years " in q:
-            return ResolvedField(d.years_of_experience, 0.85 if d.years_of_experience else 0.0, "defaults")
+        if any(tok in q for tok in (" current ctc ", " current salary ", " last drawn ", " annual ctc ", " current annual ", " fixed compensation ")) and " expected " not in q and " desired " not in q:
+            for qa_key in ("Current annual fixed compensation (Rs LPA)", "Current Salary", "Current CTC"):
+                qa_entry, qa_score = self.db.find_best_qa_match(qa_key)
+                if qa_entry and qa_score >= 0.72 and qa_entry.answer.strip():
+                    matched_val = self._match_option(qa_entry.answer, options) if options else qa_entry.answer
+                    return ResolvedField(matched_val, 0.88, "qa_bank")
+            qa_entry, qa_score = self.db.find_best_qa_match(label)
+            if qa_entry and qa_score >= 0.65 and qa_entry.answer.strip():
+                matched_val = self._match_option(qa_entry.answer, options) if options else qa_entry.answer
+                return ResolvedField(matched_val, qa_score, "qa_bank")
+            return ResolvedField("", 0.0, "none")
+        if any(tok in q for tok in (" salary ", " compensation ", " pay expectation ", " desired pay ", " expected ctc ")):
+            return ResolvedField(self._match_option(d.desired_salary, options), 0.88 if d.desired_salary else 0.0, "defaults")
+        if any(tok in q for tok in (" years of experience ", " how many years ", " work experience ", " total experience ")):
+            yoe = d.years_of_experience
+            if options and yoe.strip().lower() in {"0", "0.0", "fresher", "none", "less than 1"}:
+                for preferred in ("Fresher", "0-1 Year", "0-1", "Less than 1"):
+                    for opt in options:
+                        if preferred.lower() in opt.lower():
+                            return ResolvedField(opt, 0.88, "defaults")
+            return ResolvedField(self._match_option(yoe, options), 0.85 if yoe else 0.0, "defaults")
         if " highest level of education " in q or " education level " in q:
-            return ResolvedField(self._match_option(d.highest_education, options), 0.86 if d.highest_education else 0.0, "defaults")
+            edu_target = d.highest_education or (self.profile.education[0].degree if self.profile.education else "")
+            return ResolvedField(self._match_option(edu_target, options), 0.86 if edu_target else 0.0, "defaults")
         if " university " in q or " school " in q or " college " in q:
             school = self.profile.education[0].school if self.profile.education else ""
             return ResolvedField(school, 0.86 if school else 0.0, "profile")
@@ -265,6 +283,34 @@ class FieldResolver:
         for opt in options:
             if opt.strip().lower() == t_low:
                 return opt
+
+        # Numeric value matching against range options (e.g., "0" -> "0-1 LPA", "0-1 Year")
+        if re.fullmatch(r"\d+(?:\.\d+)?", t_low):
+            num_val = float(t_low)
+            for opt in options:
+                rng = re.search(r"(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)", opt)
+                if rng:
+                    lo, hi = float(rng.group(1)), float(rng.group(2))
+                    if lo <= num_val <= hi:
+                        return opt
+                if num_val == 0 and any(tok in opt.lower() for tok in ("fresher", "none", "not applicable", "0 year")):
+                    return opt
+
+        # Common education degree equivalence matching
+        norm_t = f" {normalize_question(target)} "
+        degree_groups = (
+            (" bachelor ", " bachelors ", " bachelor s ", " bachelor s degree ", " b tech ", " btech ", " b e ", " be ", " b sc ", " bsc ", " undergraduate "),
+            (" master ", " masters ", " master s ", " master s degree ", " m tech ", " mtech ", " m e ", " me ", " m sc ", " msc ", " postgraduate "),
+            (" diploma ", " associate "),
+            (" phd ", " doctorate ", " doctoral "),
+        )
+        for group in degree_groups:
+            if any(tok in norm_t for tok in group):
+                for opt in options:
+                    norm_o = f" {normalize_question(opt)} "
+                    if any(tok in norm_o for tok in group):
+                        return opt
+
         for opt in options:
             o_low = opt.strip().lower()
             if t_low in o_low or o_low in t_low:

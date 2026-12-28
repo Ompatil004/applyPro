@@ -40,14 +40,27 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
             const isVisible = (el) => {
                 if (!el) return false;
                 const s = window.getComputedStyle(el);
-                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                if (s.display === 'none' || s.visibility === 'hidden') return false;
                 const rect = el.getBoundingClientRect();
-                return rect.width > 0 && rect.height > 0;
+                if (rect.width <= 0 || rect.height <= 0) return false;
+                if (s.opacity === '0') {
+                    // Microsoft Forms & custom UI libraries hide native radios/checkboxes at opacity:0 behind styled wrappers
+                    const tag = el.tagName.toLowerCase();
+                    const type = (el.getAttribute('type') || '').toLowerCase();
+                    if (tag === 'input' && (type === 'radio' || type === 'checkbox')) {
+                        const wrap = el.closest('[data-automation-id="choiceItem"], label, [role="radiogroup"], [role="group"], [data-automation-id="questionItem"]');
+                        if (!wrap) return false;
+                        const ws = window.getComputedStyle(wrap);
+                        return ws.display !== 'none' && ws.visibility !== 'hidden' && ws.opacity !== '0';
+                    }
+                    return false;
+                }
+                return true;
             };
 
             const isGenericLabel = (s) => {
-                const clean = (s || '').replace(/\\s+/g, ' ').trim();
-                return !clean || /^(single line text|multi line text|enter your answer|your answer|short answer|long answer|type your answer|select an option|text)$/i.test(clean);
+                const clean = (s || '').replace(/\\s+/g, ' ').replace(/[.:*]+$/g, '').trim();
+                return !clean || /^(single line text|multi line text|single choice|multiple choice|enter your answer|your answer|short answer|long answer|type your answer|select an option|text)$/i.test(clean);
             };
 
             const getLabelText = (el) => {
@@ -87,10 +100,12 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
 
             const isRequired = (el, label) => {
                 if (el.required || el.getAttribute('aria-required') === 'true') return true;
+                if (/^other answer$/i.test(label.trim())) return false;
                 if (label.includes('*')) return true;
-                const container = el.closest('[data-automation-id^="formField"], .field, .form-group, fieldset');
-                if (container && container.innerText.includes('*')) return true;
-                return false;
+                const container = el.closest('[data-automation-id="questionItem"], [data-automation-id^="formField"], .field, .form-group, fieldset');
+                if (!container) return false;
+                if (container.querySelector('[data-automation-id="requiredStar"], [aria-label*="Required" i]')) return true;
+                return container.innerText.includes('*');
             };
 
             const results = [];
@@ -132,11 +147,18 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
                     const radios = (type === 'radio' && el.getAttribute('name'))
                         ? Array.from(document.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.getAttribute('name'))}"]`))
                         : Array.from((rg || el.parentElement).querySelectorAll('input[type="radio"], [role="radio"]'));
-                    const container = rg || el.parentElement;
+                    const container = el.closest('[data-automation-id="questionItem"], [data-automation-id^="formField"], fieldset, .field, .form-group') || rg || el.parentElement;
                     let qLabel = '';
                     if (container) {
                         const qNode = container.querySelector('[data-automation-id="questionTitle"], [role="heading"], legend, .label, p, h3, h4, label:not(:has(input))');
-                        if (qNode) qLabel = qNode.innerText.trim();
+                        if (qNode && !isGenericLabel(qNode.innerText)) qLabel = qNode.innerText.trim();
+                    }
+                    if (!qLabel && rg) {
+                        const labelledBy = rg.getAttribute('aria-labelledby');
+                        if (labelledBy) {
+                            const parts = labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText?.trim()).filter(s => s && !isGenericLabel(s));
+                            if (parts.length) qLabel = parts.join(' ');
+                        }
                     }
                     if (!qLabel) qLabel = groupName;
                     const options = [];
@@ -144,13 +166,21 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
                     const fid = `aa_field_${idx++}`;
                     radios.forEach((r, rIdx) => {
                         r.setAttribute('data-autoapply-group', fid);
-                        const rLbl = (r.innerText || getLabelText(r) || r.value || `Option ${rIdx + 1}`).replace(/\\s+/g, ' ').trim();
+                        const choiceWrap = r.closest('[data-automation-id="choiceItem"]');
+                        const rLbl = (
+                            (choiceWrap && choiceWrap.innerText) ||
+                            r.innerText ||
+                            getLabelText(r) ||
+                            r.getAttribute('aria-label') ||
+                            r.value ||
+                            `Option ${rIdx + 1}`
+                        ).replace(/\\s+/g, ' ').trim();
                         options.push(rLbl.replace(/\\*$/, '').trim());
                         if (r.checked || r.getAttribute('aria-checked') === 'true') checkedVal = rLbl;
                     });
                     results.push({
                         field_id: fid,
-                        label: qLabel.replace(/\\s+/g, ' ').trim(),
+                        label: qLabel.replace(/\\s+/g, ' ').replace(/\\*$/, '').trim(),
                         field_type: 'radio',
                         required: isRequired(el, qLabel),
                         options,
@@ -271,27 +301,50 @@ async def _fill_control(
             radios = page.locator(f'[data-autoapply-group="{fid}"]')
             r_count = await radios.count()
             target_low = value.strip().lower()
+            candidates: list[tuple[int, str]] = []
             for i in range(r_count):
                 r = radios.nth(i)
                 r_text = await r.evaluate(
                     """(el) => {
+                        const choiceWrap = el.closest('[data-automation-id="choiceItem"]');
+                        if (choiceWrap && choiceWrap.innerText && choiceWrap.innerText.trim()) return choiceWrap.innerText.trim();
                         if (el.innerText && el.innerText.trim()) return el.innerText.trim();
+                        const labelledBy = el.getAttribute('aria-labelledby');
+                        if (labelledBy) {
+                            const parts = labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText?.trim()).filter(Boolean);
+                            if (parts.length) return parts.join(' ');
+                        }
                         if (el.id) {
                             const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
                             if (l) return l.innerText.trim();
                         }
                         const wrap = el.closest('label');
-                        return (wrap ? wrap.innerText : el.value || '').trim();
+                        return (wrap ? wrap.innerText : el.getAttribute('aria-label') || el.value || '').trim();
                     }"""
                 )
-                r_low = r_text.lower()
-                if r_low == target_low or target_low in r_low or r_low in target_low:
-                    tag_name = await r.evaluate("el => el.tagName.toLowerCase()")
-                    if tag_name == "input":
-                        await r.check(force=True)
-                    else:
-                        await r.click()
-                    return True
+                candidates.append((i, r_text.strip()))
+
+            matched_idx: Optional[int] = None
+            for i, txt in candidates:
+                if txt.lower() == target_low:
+                    matched_idx = i
+                    break
+            if matched_idx is None:
+                for i, txt in candidates:
+                    t_low = txt.lower()
+                    if t_low and (target_low in t_low or t_low in target_low):
+                        matched_idx = i
+                        break
+            if matched_idx is not None:
+                r = radios.nth(matched_idx)
+                tag_name = await r.evaluate("el => el.tagName.toLowerCase()")
+                if tag_name == "input":
+                    await r.check(force=True)
+                    if not await r.is_checked():
+                        await r.evaluate('(el) => (el.closest(\'[data-automation-id="choiceItem"], label\') || el).click()')
+                else:
+                    await r.click()
+                return True
             return False
 
         loc = await find_first_visible(page, f'[data-autoapply-id="{fid}"]')
@@ -531,6 +584,10 @@ async def _check_confirmation(page: Page) -> bool:
         "application has been submitted",
         "we have received your application",
         "your application was submitted",
+        "your response was submitted",
+        "your response has been recorded",
+        "response was submitted",
+        "thanks! your response",
         "successfully submitted",
         "thank you for your interest",
         "application received",
