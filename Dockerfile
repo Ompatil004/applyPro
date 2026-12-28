@@ -14,10 +14,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt ./
 RUN pip install --upgrade pip && \
     pip install -r requirements.txt && \
-    playwright install --with-deps chromium
+    DEBIAN_FRONTEND=noninteractive playwright install --with-deps chromium && \
+    rm -rf /var/lib/apt/lists/*
 
 COPY backend/ ./backend/
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
