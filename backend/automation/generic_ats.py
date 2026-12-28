@@ -7,7 +7,7 @@ from typing import Any, Callable, Optional
 from playwright.async_api import Page
 
 from backend.automation.base import FieldResolver, find_first_visible, save_screenshot, try_click_apply_button
-from backend.automation.detector import detect_captcha_or_block, detect_login_wall
+from backend.automation.detector import detect_captcha_or_block, detect_login_wall, has_blocking_interstitial
 from backend.automation.workday import (
     AutomationOutcome,
     _check_confirmation,
@@ -74,13 +74,13 @@ async def run_generic_ats_flow(
     for step in range(1, 7):
         await page.wait_for_timeout(900)
 
-        captcha_msg = await detect_captcha_or_block(page)
-        if captcha_msg:
+        blocking_msg = await has_blocking_interstitial(page)
+        if blocking_msg:
             shot = await save_screenshot(page, job_id, f"step{step}_captcha")
-            log_fn("warning", captcha_msg)
+            log_fn("warning", blocking_msg)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
-                pause_reason=captcha_msg,
+                pause_reason=blocking_msg,
                 filled_summary=filled_summary,
                 screenshot_path=shot,
             )
@@ -166,6 +166,17 @@ async def run_generic_ats_flow(
             )
 
         if btn_kind == "submit":
+            captcha_before_submit = await detect_captcha_or_block(page)
+            if captcha_before_submit:
+                shot_c = await save_screenshot(page, job_id, f"step{step}_captcha")
+                log_fn("warning", captcha_before_submit)
+                return AutomationOutcome(
+                    status=JobStatus.WAITING_USER,
+                    pause_reason=captcha_before_submit,
+                    filled_summary=filled_summary,
+                    screenshot_path=shot_c,
+                )
+
             shot = await save_screenshot(page, job_id, "ready_to_submit")
             if not auto_submit:
                 log_fn("info", "Form filled cleanly. Waiting for your approval to click Submit.")
@@ -216,6 +227,17 @@ async def run_generic_ats_flow(
                 status=JobStatus.SUBMITTED,
                 filled_summary=filled_summary,
                 screenshot_path=shot_done,
+            )
+
+        captcha_before_next = await detect_captcha_or_block(page)
+        if captcha_before_next:
+            shot_c = await save_screenshot(page, job_id, f"step{step}_captcha")
+            log_fn("warning", captcha_before_next)
+            return AutomationOutcome(
+                status=JobStatus.WAITING_USER,
+                pause_reason=captcha_before_next,
+                filled_summary=filled_summary,
+                screenshot_path=shot_c,
             )
 
         log_fn("info", f"Advancing to next form page (step {step + 1})...")

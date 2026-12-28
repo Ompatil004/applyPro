@@ -377,6 +377,34 @@ async def test_generic_portal_autosubmit_and_captcha_pause(
         assert outcome_cap.status == JobStatus.WAITING_USER
         assert "CAPTCHA" in outcome_cap.pause_reason or "verification" in outcome_cap.pause_reason.lower()
 
+        # 3. Passive invisible reCAPTCHA v3 badge does NOT falsely block form filling
+        page3 = await browser.new_page()
+        await page3.set_content(
+            """<!DOCTYPE html><html><body>
+              <div class="grecaptcha-badge" style="width:256px;height:60px;">
+                <iframe src="https://www.google.com/recaptcha/api2/anchor?k=abc&size=invisible" width="256" height="60"></iframe>
+              </div>
+              <form onsubmit="event.preventDefault(); document.body.innerHTML='<p>Thank you for applying!</p>';">
+                <label for="fn">Full name *</label><input id="fn" type="text" required />
+                <label for="em">Email address *</label><input id="em" type="email" required />
+                <button type="submit">Submit</button>
+              </form>
+            </body></html>"""
+        )
+        assert await detect_captcha_or_block(page3) is None
+        outcome_inv = await run_generic_ats_flow(
+            page=page3,
+            job_id="inv1",
+            profile=profile,
+            resolver=resolver,
+            resume_pdf_path=pdf_path,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _lvl, _m: None,
+        )
+        assert outcome_inv.status == JobStatus.SUBMITTED
+        assert outcome_inv.filled_summary.get("Full name") == "Maya Lin"
+
         await browser.close()
 
 

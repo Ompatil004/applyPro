@@ -8,7 +8,7 @@ from typing import Any, Callable, Optional
 from playwright.async_api import Page
 
 from backend.automation.base import FieldResolver, find_first_visible, save_screenshot, try_click_apply_button
-from backend.automation.detector import detect_captcha_or_block, detect_login_wall
+from backend.automation.detector import detect_captcha_or_block, detect_login_wall, has_blocking_interstitial
 from backend.models import JobStatus, MasterProfile, PendingQuestion
 
 
@@ -422,13 +422,13 @@ async def run_workday_flow(
     for step in range(1, 11):
         await page.wait_for_timeout(1000)
 
-        captcha_msg = await detect_captcha_or_block(page)
-        if captcha_msg:
+        blocking_msg = await has_blocking_interstitial(page)
+        if blocking_msg:
             shot = await save_screenshot(page, job_id, f"wd_step{step}_captcha")
-            log_fn("warning", captcha_msg)
+            log_fn("warning", blocking_msg)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
-                pause_reason=captcha_msg,
+                pause_reason=blocking_msg,
                 filled_summary=filled_summary,
                 screenshot_path=shot,
             )
@@ -511,6 +511,17 @@ async def run_workday_flow(
                 pause_reason="Could not locate Workday Next/Submit button automatically. Please inspect the browser window and click Resume.",
                 filled_summary=filled_summary,
                 screenshot_path=shot,
+            )
+
+        captcha_before_btn = await detect_captcha_or_block(page)
+        if captcha_before_btn:
+            shot_c = await save_screenshot(page, job_id, f"wd_step{step}_captcha")
+            log_fn("warning", captcha_before_btn)
+            return AutomationOutcome(
+                status=JobStatus.WAITING_USER,
+                pause_reason=captcha_before_btn,
+                filled_summary=filled_summary,
+                screenshot_path=shot_c,
             )
 
         if btn_kind == "submit":

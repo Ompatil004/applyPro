@@ -15,6 +15,8 @@ def detect_platform(url: str, html: str = "") -> str:
         return "Lever"
     if "ashbyhq.com" in u or "ashby-job" in h:
         return "Ashby"
+    if "recruitee.com" in u or "recruitee" in h:
+        return "Recruitee"
     if "smartrecruiters.com" in u:
         return "SmartRecruiters"
     if "icims.com" in u:
@@ -23,25 +25,18 @@ def detect_platform(url: str, html: str = "") -> str:
 
 
 async def detect_captcha_or_block(page: Page) -> Optional[str]:
-    """Detect CAPTCHA or anti-bot verification gates without attempting to bypass them."""
+    """Detect active interactive CAPTCHA or anti-bot verification gates (ignoring passive invisible badges)."""
     try:
         finding = await page.evaluate(
             """() => {
-                const selectors = [
-                    'iframe[src*="recaptcha"]',
-                    'iframe[src*="hcaptcha"]',
-                    'iframe[src*="challenges.cloudflare.com"]',
-                    '.g-recaptcha',
-                    '.h-captcha',
-                    '[data-sitekey]',
-                    'input[name="cf-turnstile-response"]'
-                ];
-                for (const sel of selectors) {
-                    const el = document.querySelector(sel);
-                    if (el && (el.offsetWidth > 0 || el.offsetHeight > 0 || sel.includes('turnstile'))) {
-                        return 'CAPTCHA / anti-bot verification widget detected.';
-                    }
-                }
+                const isBoxVisible = (el) => {
+                    if (!el) return false;
+                    const s = window.getComputedStyle(el);
+                    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 12 && r.height > 12;
+                };
+
                 const bodyText = (document.body?.innerText || '').toLowerCase();
                 const blockPhrases = [
                     'verify you are human',
@@ -55,6 +50,36 @@ async def detect_captcha_or_block(page: Page) -> Optional[str]:
                         return `Human verification gate detected ("${phrase}").`;
                     }
                 }
+
+                // Active visual challenge popups (e.g. reCAPTCHA image grid)
+                const challengeFrames = document.querySelectorAll('iframe[src*="recaptcha"][src*="bframe"], iframe[src*="hcaptcha"][src*="challenge"]');
+                for (const frame of challengeFrames) {
+                    if (isBoxVisible(frame)) {
+                        return 'Active CAPTCHA challenge popup detected.';
+                    }
+                }
+
+                const selectors = [
+                    'iframe[src*="recaptcha"]',
+                    'iframe[src*="hcaptcha"]',
+                    'iframe[src*="challenges.cloudflare.com"]',
+                    '.g-recaptcha',
+                    '.h-captcha',
+                    '[data-sitekey]',
+                    '.cf-turnstile'
+                ];
+                for (const sel of selectors) {
+                    const nodes = document.querySelectorAll(sel);
+                    for (const el of nodes) {
+                        if (el.closest('.grecaptcha-badge')) continue;
+                        if (el.getAttribute('data-size') === 'invisible') continue;
+                        const src = (el.getAttribute('src') || '').toLowerCase();
+                        if (src.includes('size=invisible')) continue;
+                        if (isBoxVisible(el)) {
+                            return 'CAPTCHA / anti-bot verification widget detected.';
+                        }
+                    }
+                }
                 return null;
             }"""
         )
@@ -62,6 +87,25 @@ async def detect_captcha_or_block(page: Page) -> Optional[str]:
             return f"{finding} Please complete verification in the browser window, then click Resume."
     except Exception:
         pass
+    return None
+
+
+async def has_blocking_interstitial(page: Page) -> Optional[str]:
+    """Detect full-page anti-bot block when no fillable form inputs are present."""
+    msg = await detect_captcha_or_block(page)
+    if not msg:
+        return None
+    has_inputs = await page.evaluate(
+        """() => {
+            const inputs = document.querySelectorAll('input:not([type="hidden"]):not([type="submit"]), textarea, select');
+            return Array.from(inputs).some(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 20 && r.height > 14 && window.getComputedStyle(el).display !== 'none';
+            });
+        }"""
+    )
+    if not has_inputs or "Human verification gate" in msg or "Active CAPTCHA challenge popup" in msg:
+        return msg
     return None
 
 
