@@ -21,6 +21,8 @@ def detect_platform(url: str, html: str = "") -> str:
         return "SmartRecruiters"
     if "icims.com" in u:
         return "iCIMS"
+    if "avature.net" in u or "avature" in h:
+        return "Avature"
     return "Career Portal"
 
 
@@ -133,14 +135,28 @@ async def detect_login_wall(page: Page) -> Optional[str]:
                 }
                 const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVisible);
                 const appInputs = Array.from(document.querySelectorAll('input[type="file"], input[name*="first" i], input[name*="resume" i], [data-automation-id="bottom-navigation-next-button"]')).filter(isVisible);
-                if (pwInputs.length > 0 && appInputs.length === 0) {
+                const guestMethodBtn = Array.from(document.querySelectorAll('a, button')).filter(isVisible).some(el => {
+                    const id = (el.id || '').toLowerCase();
+                    const t = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    return (
+                        id === 'methodbutton--file'
+                        || id.startsWith('methodbutton--')
+                        || t === 'with resume'
+                        || t === 'upload resume'
+                        || t === 'upload from computer'
+                        || t === 'apply manually'
+                        || t === 'fill manually'
+                        || t.includes('continue without')
+                    );
+                });
+                if (pwInputs.length > 0 && appInputs.length === 0 && !guestMethodBtn) {
                     return 'Account login required before accessing the application form.';
                 }
                 const authChooser = Array.from(document.querySelectorAll('button, a')).filter(isVisible).some(el => {
                     const t = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
                     return t === 'sign in with email' || t === 'continue with email' || t === 'sign in with google';
                 });
-                if (authChooser && appInputs.length === 0) {
+                if (authChooser && appInputs.length === 0 && !guestMethodBtn) {
                     return 'Account sign-in required before accessing the application form.';
                 }
                 return null;

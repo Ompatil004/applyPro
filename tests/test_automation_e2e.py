@@ -1262,3 +1262,114 @@ Engineer building web applications, seeking a software engineering role.
         assert out_wd3.status == JobStatus.SUBMITTED
         assert "India (+91)" in (await pg3.content()) or out_wd3.filled_summary.get("Country Phone Code")
         await b.close()
+
+
+@pytest.mark.asyncio
+async def test_avature_cookie_reload_and_with_resume_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from backend.automation.base import dismiss_cookie_banners, extract_job_details
+    from backend.automation.detector import detect_platform, detect_login_wall
+    from backend.automation.generic_ats import run_generic_ats_flow
+    import backend.automation.base as base_mod
+
+    monkeypatch.setattr(base_mod, "SCREENSHOTS_DIR", tmp_path / "screenshots")
+
+    class _AvatureHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/ApplicationMethods"):
+                body = b"""<!DOCTYPE html><html><head><title>Technical Support Specialist</title></head><body>
+                  <div class="CookieBannerWidget" id="cookies-wrapper" role="dialog" style="position:fixed;inset:0;background:#fff;z-index:99;">
+                    <p>This portal uses essential cookies.</p>
+                    <button id="cookies-reject-all-button" type="button" onclick="
+                      document.cookie = 'cookie_ok=1';
+                      document.getElementById('cookies-wrapper').style.display='none';
+                      setTimeout(() => { window.location.reload(); }, 950);
+                    ">Reject all</button>
+                  </div>
+                  <script>
+                    if (document.cookie.includes('cookie_ok=1')) {
+                      document.getElementById('cookies-wrapper').style.display = 'none';
+                    }
+                  </script>
+                  <h1>Technical Support Specialist</h1>
+                  <h2>First time here?</h2>
+                  <a id="methodButton--file" href="#upload" onclick="event.preventDefault(); document.getElementById('hiddenRes').click();">With resume</a>
+                  <form id="manualRegisterMethodsForm" style="height:0px;overflow:hidden;">
+                    <input id="hiddenRes" type="file" onchange="if (this.files.length) { window.location.href = '/PersonalInfo?uploaded=1'; }" />
+                  </form>
+                  <h2>Already registered?</h2>
+                  <form id="submitForm">
+                    <label for="username">Username</label><input id="username" type="text" />
+                    <label for="password">Password</label><input id="password" type="password" />
+                    <button id="login" type="button">Log in</button>
+                  </form>
+                </body></html>"""
+            elif self.path.startswith("/PersonalInfo"):
+                body = b"""<!DOCTYPE html><html><head><title>Personal Information</title></head><body>
+                  <h1>Personal information</h1>
+                  <form onsubmit="event.preventDefault(); document.body.innerHTML='<h2>Thank you for applying! Your application has been submitted.</h2>';">
+                    <label for="fn">First Name *</label><input id="fn" name="firstName" required />
+                    <label for="em">Email *</label><input id="em" type="email" name="email" required />
+                    <button type="submit">Submit Application</button>
+                  </form>
+                </body></html>"""
+            else:
+                body = b"<html><body>OK</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _AvatureHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+
+    try:
+        db = Database(db_path=tmp_path / "avature.db")
+        profile = _build_profile()
+        db.save_profile(profile)
+        dummy_pdf = tmp_path / "master.pdf"
+        dummy_pdf.write_bytes(b"%PDF-1.4\n%AVATURE\n%%EOF")
+
+        assert detect_platform("https://kyndryl.avature.net/en_US/careersmarketplace/ApplicationMethods?jobId=13320", "") == "Avature"
+
+        from playwright.async_api import async_playwright as _ap
+
+        async with _ap() as p:
+            browser = await p.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.goto(f"http://127.0.0.1:{port}/ApplicationMethods?jobId=13320", wait_until="domcontentloaded")
+
+            _, company, _, _ = await extract_job_details(
+                page, "https://kyndryl.avature.net/en_US/careersmarketplace/ApplicationMethods?jobId=13320"
+            )
+            assert company == "Kyndryl"
+
+            await dismiss_cookie_banners(page)
+            # Login wall must NOT false-positive when 'With resume' guest method is visible alongside 'Already registered?'
+            assert await detect_login_wall(page) is None
+
+            out = await run_generic_ats_flow(
+                page=page,
+                job_id="avature_test",
+                profile=profile,
+                resolver=FieldResolver(profile=profile, db=db),
+                resume_pdf_path=dummy_pdf,
+                auto_submit=True,
+                confidence_threshold=0.78,
+                log_fn=lambda _l, _m: None,
+            )
+            assert out.status == JobStatus.SUBMITTED
+            assert out.filled_summary.get("First Name") == profile.personal.first_name
+            await browser.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

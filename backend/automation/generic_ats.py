@@ -64,6 +64,51 @@ async def _find_generic_action_button(page: Page) -> tuple[Optional[str], Option
     return None, None
 
 
+async def _try_trigger_resume_method_button(
+    page: Page,
+    resume_pdf_path: Optional[Path],
+    log_fn: Callable[[str, str], None],
+) -> bool:
+    """Click resume-method launcher buttons (e.g., Avature 'With resume') and feed Playwright file chooser if opened."""
+    selectors = [
+        'a#methodButton--file',
+        'button#methodButton--file',
+        'a:has-text("With resume")',
+        'button:has-text("With resume")',
+    ]
+    for sel in selectors:
+        loc = await find_first_visible(page, sel)
+        if loc is None:
+            continue
+        try:
+            btn_txt = (await loc.inner_text()).strip() or "With resume"
+            log_fn("info", f"Clicking '{btn_txt}' to upload resume and begin application...")
+            try:
+                async with page.expect_file_chooser(timeout=3000) as fc_info:
+                    await loc.click()
+                fc = await fc_info.value
+                if resume_pdf_path and resume_pdf_path.exists():
+                    await fc.set_files(str(resume_pdf_path))
+                    log_fn("success", f"Uploaded resume via '{btn_txt}': {resume_pdf_path.name}")
+                    await page.wait_for_timeout(2000)
+                    try:
+                        await page.wait_for_load_state("domcontentloaded", timeout=10000)
+                    except Exception:
+                        pass
+                return True
+            except Exception:
+                # No file chooser dialog opened; click may still trigger modal or page navigation
+                await page.wait_for_timeout(1600)
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=8000)
+                except Exception:
+                    pass
+                return True
+        except Exception:
+            continue
+    return False
+
+
 async def run_generic_ats_flow(
     page: Page,
     job_id: str,
@@ -77,11 +122,47 @@ async def run_generic_ats_flow(
     filled_summary: dict[str, str] = {}
 
     await try_click_apply_button(page, log_fn)
+    resume_method_clicked = False
 
-    for step in range(1, 7):
+    for step in range(1, 9):
         await page.wait_for_timeout(900)
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=5000)
+        except Exception:
+            pass
 
-        blocking_msg = await has_blocking_interstitial(page)
+        async def _scan_with_nav_retry() -> tuple[Optional[str], Optional[str], bool, list[dict[str, Any]]]:
+            nonlocal resume_method_clicked
+            for attempt in range(2):
+                try:
+                    await dismiss_cookie_banners(page)
+                    if not resume_method_clicked:
+                        clicked_method = await _try_trigger_resume_method_button(page, resume_pdf_path, log_fn)
+                        if clicked_method:
+                            resume_method_clicked = True
+                    blocking = await has_blocking_interstitial(page)
+                    if blocking:
+                        return blocking, None, False, []
+                    login = await detect_login_wall(page)
+                    if login:
+                        return None, login, False, []
+                    if await _check_confirmation(page):
+                        return None, None, True, []
+                    await _upload_resume_if_present(page, resume_pdf_path, log_fn)
+                    scanned = await _scan_form_fields(page)
+                    return None, None, False, scanned
+                except Exception as exc:
+                    if attempt == 0 and "execution context was destroyed" in str(exc).lower():
+                        await page.wait_for_timeout(1400)
+                        try:
+                            await page.wait_for_load_state("domcontentloaded", timeout=8000)
+                        except Exception:
+                            pass
+                        continue
+                    raise
+            return None, None, False, []
+
+        blocking_msg, login_msg, confirmed, fields = await _scan_with_nav_retry()
         if blocking_msg:
             shot = await save_screenshot(page, job_id, f"step{step}_captcha", db=resolver.db)
             log_fn("warning", blocking_msg)
@@ -92,7 +173,6 @@ async def run_generic_ats_flow(
                 screenshot_path=shot,
             )
 
-        login_msg = await detect_login_wall(page)
         if login_msg:
             shot = await save_screenshot(page, job_id, f"step{step}_login", db=resolver.db)
             log_fn("warning", login_msg)
@@ -103,7 +183,7 @@ async def run_generic_ats_flow(
                 screenshot_path=shot,
             )
 
-        if await _check_confirmation(page):
+        if confirmed:
             shot = await save_screenshot(page, job_id, "submitted", full_page=True, db=resolver.db)
             log_fn("success", "Application confirmation detected.")
             return AutomationOutcome(
@@ -112,10 +192,6 @@ async def run_generic_ats_flow(
                 screenshot_path=shot,
                 submitted_url=page.url,
             )
-
-        await dismiss_cookie_banners(page)
-        await _upload_resume_if_present(page, resume_pdf_path, log_fn)
-        fields = await _scan_form_fields(page)
 
         if not fields and step == 1:
             clicked_more = await try_click_apply_button(page, log_fn)
@@ -160,7 +236,7 @@ async def run_generic_ats_flow(
 
             all_pending = pending + fill_failures
             if all_pending:
-                shot = await save_screenshot(page, job_id, f"step{step}_questions", db=resolver.db)
+                shot = await save_screenshot(page, job_id, f"step{step}_questions", full_page=True, db=resolver.db)
                 reason = f"{len(all_pending)} required question(s) need your input before continuing."
                 log_fn("warning", reason)
                 return AutomationOutcome(
@@ -263,7 +339,7 @@ async def run_generic_ats_flow(
         await btn_loc.click()
         await page.wait_for_timeout(1500)
 
-    shot = await save_screenshot(page, job_id, "max_steps")
+    shot = await save_screenshot(page, job_id, "max_steps", full_page=True, db=resolver.db)
     return AutomationOutcome(
         status=JobStatus.WAITING_USER,
         pause_reason="Reached maximum steps for multi-page portal. Please finish in browser or click Resume.",

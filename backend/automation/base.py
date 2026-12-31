@@ -388,7 +388,7 @@ async def extract_job_details(page: Page, url: str) -> tuple[str, str, str, str]
         og_site = soup.find("meta", attrs={"property": "og:site_name"})
         if og_site and og_site.get("content"):
             company = str(og_site["content"]).strip()
-        elif "myworkdayjobs.com" in url.lower():
+        elif "myworkdayjobs.com" in url.lower() or "avature.net" in url.lower():
             host = url.split("//")[-1].split("/")[0]
             company = host.split(".")[0].replace("-", " ").title()
         elif "greenhouse.io" in url.lower() or "lever.co" in url.lower() or "ashbyhq.com" in url.lower():
@@ -497,7 +497,13 @@ async def dismiss_cookie_banners(page: Page) -> None:
                 label,
             )
             if clicked:
-                await page.wait_for_timeout(350)
+                # Some portals (e.g., Avature CookieBanner) schedule a full page reload ~1s after saving consent
+                await page.wait_for_timeout(1600)
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=8000)
+                except Exception:
+                    pass
+                await page.wait_for_timeout(450)
                 return
         except Exception:
             continue
