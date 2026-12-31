@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import re
 import sqlite3
@@ -561,6 +562,27 @@ class Database:
 
     def get_job_resume_tex(self, job_id: str) -> Optional[str]:
         return self._store.kv_get(f"job_tex:{job_id}")
+
+    @staticmethod
+    def _tex_hash(tex_source: str) -> str:
+        return hashlib.sha256(tex_source.encode("utf-8")).hexdigest()[:24]
+
+    def save_compiled_tex_pdf(self, tex_source: str, pdf_bytes: bytes) -> None:
+        if not tex_source or not pdf_bytes:
+            return
+        encoded = base64.b64encode(pdf_bytes).decode("ascii")
+        self._store.kv_set(f"texpdf:{self._tex_hash(tex_source)}", encoded, utc_now_iso())
+
+    def get_compiled_tex_pdf(self, tex_source: str) -> Optional[bytes]:
+        if not tex_source:
+            return None
+        raw = self._store.kv_get(f"texpdf:{self._tex_hash(tex_source)}")
+        if not raw:
+            return None
+        try:
+            return base64.b64decode(raw)
+        except Exception:
+            return None
 
     def list_qa(self) -> list[QAEntry]:
         return [QAEntry(**row) for row in self._store.qa_list()]

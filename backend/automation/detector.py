@@ -136,6 +136,13 @@ async def detect_login_wall(page: Page) -> Optional[str]:
                 if (pwInputs.length > 0 && appInputs.length === 0) {
                     return 'Account login required before accessing the application form.';
                 }
+                const authChooser = Array.from(document.querySelectorAll('button, a')).filter(isVisible).some(el => {
+                    const t = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    return t === 'sign in with email' || t === 'continue with email' || t === 'sign in with google';
+                });
+                if (authChooser && appInputs.length === 0) {
+                    return 'Account sign-in required before accessing the application form.';
+                }
                 return null;
             }"""
         )

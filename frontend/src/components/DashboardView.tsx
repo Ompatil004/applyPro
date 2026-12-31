@@ -66,6 +66,12 @@ export function DashboardView({
   const [remoteTick, setRemoteTick] = useState(0);
   const [remoteTypeText, setRemoteTypeText] = useState("");
   const [remoteBusy, setRemoteBusy] = useState(false);
+  const [browserIsLogin, setBrowserIsLogin] = useState(false);
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginCreateAccount, setLoginCreateAccount] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginNotice, setLoginNotice] = useState("");
 
   useEffect(() => {
     if (initialSharedUrl) {
@@ -105,6 +111,15 @@ export function DashboardView({
   );
 
   useEffect(() => {
+    setLoginPassword("");
+    setLoginNotice("");
+    setLoginCreateAccount(false);
+    if (profile?.personal.email && !loginEmail) {
+      setLoginEmail(profile.personal.email);
+    }
+  }, [selectedJob?.id, profile?.personal.email]);
+
+  useEffect(() => {
     if (!selectedJob) return;
     const initial: Record<string, string> = {};
     for (const pq of selectedJob.pending_questions) {
@@ -118,17 +133,54 @@ export function DashboardView({
         .then((st) => {
           setRemoteHasSession(st.has_live_session);
           setRemoteUrl(st.current_url);
+          setBrowserIsLogin(Boolean(st.is_login_wall));
           if (st.has_live_session && selectedJob.pending_questions.length === 0) {
             setRemoteOpen(true);
             setRemoteTick((t) => t + 1);
           }
         })
-        .catch(() => setRemoteHasSession(false));
+        .catch(() => {
+          setRemoteHasSession(false);
+          setBrowserIsLogin(false);
+        });
     } else {
       setRemoteHasSession(false);
+      setBrowserIsLogin(false);
       setRemoteOpen(false);
     }
   }, [selectedJob?.id, selectedJob?.updated_at, selectedJob?.status]);
+
+  async function handleQuickSignIn() {
+    if (!selectedJob || loginBusy) return;
+    if (!loginEmail.trim() || !loginPassword) {
+      setLoginNotice("Enter both your email and password.");
+      return;
+    }
+    setLoginBusy(true);
+    setLoginNotice("");
+    const pw = loginPassword;
+    setLoginPassword("");
+    try {
+      const res = await api.signInPausedBrowser(selectedJob.id, {
+        email: loginEmail.trim(),
+        password: pw,
+        create_account: loginCreateAccount,
+        auto_resume: true,
+      });
+      setRemoteUrl(res.current_url);
+      setRemoteTick((t) => t + 1);
+      if (res.resumed) {
+        setLoginNotice("Signed in cleanly! Resuming application automatically...");
+        await onRefreshJobs();
+      } else if (res.error_message) {
+        setLoginNotice(res.error_message);
+      }
+    } catch (err) {
+      setLoginNotice(err instanceof Error ? err.message : "Portal sign-in failed.");
+    } finally {
+      setLoginBusy(false);
+    }
+  }
 
   async function handleRemoteAction(
     payload: { action: "click" | "type" | "key" | "scroll"; x?: number; y?: number; text?: string; key?: string; delta_y?: number }
@@ -478,6 +530,91 @@ export function DashboardView({
                       </div>
                     </div>
                   </div>
+
+                  {remoteHasSession && (browserIsLogin || /sign[- ]?in|login|account/i.test(selectedJob.pause_reason)) && (
+                    <div
+                      style={{
+                        background: "white",
+                        border: "1px solid #c7d2fe",
+                        borderRadius: 10,
+                        padding: 14,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      <div>
+                        <strong style={{ fontSize: "0.92rem", color: "#312e81" }}>
+                          Quick Portal Sign-In (Recommended)
+                        </strong>
+                        <div style={{ fontSize: "0.8rem", color: "var(--text-muted)", marginTop: 2 }}>
+                          Enter your portal credentials below — AutoApply clicks Email Sign-In, fills the fields, and resumes automatically. Your password is used once in memory and never saved.
+                        </div>
+                      </div>
+
+                      <div className="grid-2">
+                        <div className="field-group">
+                          <label className="field-label">Portal Email</label>
+                          <input
+                            className="input"
+                            type="email"
+                            placeholder="your.email@example.com"
+                            value={loginEmail}
+                            onChange={(e) => setLoginEmail(e.target.value)}
+                          />
+                        </div>
+                        <div className="field-group">
+                          <label className="field-label">Portal Password</label>
+                          <input
+                            className="input"
+                            type="password"
+                            placeholder="Enter password (never saved)"
+                            value={loginPassword}
+                            onChange={(e) => setLoginPassword(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void handleQuickSignIn();
+                              }
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      <label className="toggle-row" style={{ fontSize: "0.82rem" }}>
+                        <input
+                          type="checkbox"
+                          checked={loginCreateAccount}
+                          onChange={(e) => setLoginCreateAccount(e.target.checked)}
+                        />
+                        <span>First time on this company portal? Create a new account instead of Sign In</span>
+                      </label>
+
+                      {loginNotice && (
+                        <div className="alert alert-info" style={{ padding: "8px 10px", fontSize: "0.83rem" }}>
+                          {loginNotice}
+                        </div>
+                      )}
+
+                      <div>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={loginBusy || !loginEmail.trim() || !loginPassword}
+                          onClick={() => void handleQuickSignIn()}
+                        >
+                          <Play size={15} />
+                          {loginBusy
+                            ? loginCreateAccount
+                              ? "Creating Account & Signing In..."
+                              : "Signing In & Resuming..."
+                            : loginCreateAccount
+                            ? "Create Account & Continue"
+                            : "Sign In & Continue Automation"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {selectedJob.pending_questions.length > 0 && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 10, background: "white", padding: 12, borderRadius: 10, border: "1px solid #fde68a" }}>

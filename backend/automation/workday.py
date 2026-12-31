@@ -128,11 +128,17 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
                     const nativeRadio = parent ? parent.querySelector('input[type="radio"]') : null;
                     if (nativeRadio && isVisible(nativeRadio)) continue;
                 }
+                if (el.getAttribute('data-automation-id') === 'beecatcher' || el.getAttribute('aria-hidden') === 'true') continue;
                 if (!isVisible(el)) continue;
                 if (tag === 'input' && ['hidden', 'submit', 'button', 'reset', 'image', 'file', 'password', 'search'].includes(type)) {
                     continue;
                 }
                 if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') continue;
+
+                const fieldBoxText = ((el.closest('[data-automation-id], .field, div')?.innerText || '')).toLowerCase();
+                if (fieldBoxText.includes('for robots only') || fieldBoxText.includes('do not enter if you')) {
+                    continue;
+                }
 
                 // Skip navigation/action buttons that are not dropdowns, checkboxes, or radios
                 if (tag === 'button' && el.getAttribute('aria-haspopup') !== 'listbox' && role !== 'combobox' && role !== 'checkbox' && role !== 'radio') {

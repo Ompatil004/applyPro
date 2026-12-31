@@ -635,6 +635,42 @@ async def test_remote_browser_interaction_on_paused_page(
         await mgr.interact_paused_browser("paused_demo", action="type", text="hello-cloud")
         assert await page.locator("#remote-inp").input_value() == "hello-cloud"
 
+        # Workday-style 'Sign in with email' + Email + Password + beecatcher honeypot protection
+        login_page = await browser.new_page()
+        await login_page.set_content(
+            """<!DOCTYPE html><html><body>
+              <div id="chooser">
+                <button type="button" onclick="document.getElementById('chooser').style.display='none'; document.getElementById('email-form').style.display='block';">Sign in with email</button>
+              </div>
+              <div id="email-form" data-automation-id="signInContent" style="display:none;">
+                <input type="text" data-automation-id="email" />
+                <input type="password" data-automation-id="password" />
+                <input type="text" name="website" data-automation-id="beecatcher" value="" />
+                <button type="button" data-automation-id="signInSubmitButton" onclick="
+                  if (document.querySelector('[data-automation-id=beecatcher]').value) { window._honeypot = true; return; }
+                  window._loggedEmail = document.querySelector('[data-automation-id=email]').value;
+                  window._loggedPwLen = document.querySelector('[data-automation-id=password]').value.length;
+                  document.getElementById('email-form').style.display='none';
+                  document.getElementById('my-info').style.display='block';
+                ">Sign In</button>
+              </div>
+              <div id="my-info" style="display:none;">
+                <h2>My Information</h2>
+                <label for="fn">First Name *</label><input id="fn" type="text" required />
+              </div>
+            </body></html>"""
+        )
+        mgr._paused_pages["paused_login"] = login_page
+        st_login = await mgr.get_paused_browser_status("paused_login")
+        assert st_login["is_login_wall"] is True
+
+        sign_res = await mgr.signin_paused_browser(
+            "paused_login", email="om@example.com", password="SecretPassword1!", create_account=False
+        )
+        assert sign_res["signed_in"] is True
+        assert await login_page.evaluate("() => !window._honeypot && window._loggedEmail === 'om@example.com' && window._loggedPwLen === 16") is True
+        assert await login_page.locator("#my-info").is_visible() is True
+
         await browser.close()
 
 

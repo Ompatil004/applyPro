@@ -203,6 +203,13 @@ class BrowserInteractRequest(BaseModel):
     delta_y: float = 400.0
 
 
+class PortalSignInRequest(BaseModel):
+    email: str
+    password: str
+    create_account: bool = False
+    auto_resume: bool = True
+
+
 class PendingQuestion(BaseModel):
     field_id: str
     label: str

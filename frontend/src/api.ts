@@ -162,9 +162,25 @@ export const api = {
     request<{ deleted: boolean }>(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   getPausedBrowserStatus: (id: string) =>
-    request<{ has_live_session: boolean; current_url: string; title: string }>(
+    request<{ has_live_session: boolean; current_url: string; title: string; is_login_wall?: boolean }>(
       `/api/jobs/${encodeURIComponent(id)}/browser/status`
     ),
+  signInPausedBrowser: (
+    id: string,
+    payload: { email: string; password: string; create_account?: boolean; auto_resume?: boolean }
+  ) =>
+    request<{
+      ok: boolean;
+      signed_in: boolean;
+      resumed: boolean;
+      verification_needed: boolean;
+      error_message: string;
+      current_url: string;
+    }>(`/api/jobs/${encodeURIComponent(id)}/browser/signin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
   interactPausedBrowser: (
     id: string,
     payload: { action: "click" | "type" | "key" | "scroll"; x?: number; y?: number; text?: string; key?: string; delta_y?: number }

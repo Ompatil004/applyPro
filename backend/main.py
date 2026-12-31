@@ -43,6 +43,7 @@ from backend.models import (
     JobStatus,
     MasterProfile,
     PinUnlockRequest,
+    PortalSignInRequest,
     QACreateRequest,
     QAEntry,
     ResumeAnswersRequest,
@@ -638,6 +639,35 @@ async def browser_interact(job_id: str, req: BrowserInteractRequest) -> dict[str
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/jobs/{job_id}/browser/signin")
+async def browser_signin(job_id: str, req: PortalSignInRequest) -> dict[str, object]:
+    try:
+        res = await manager.signin_paused_browser(
+            job_id=job_id,
+            email=req.email,
+            password=req.password,
+            create_account=req.create_account,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    resumed = False
+    if res.get("signed_in") and req.auto_resume:
+        job = db.get_job(job_id)
+        if job:
+            job.status = JobStatus.QUEUED
+            job.pause_reason = ""
+            job.logs.append(JobLogEntry(level="info", message="Sign-in succeeded; resuming application automatically..."))
+            db.save_job(job)
+            await manager.enqueue_job(job.id)
+            resumed = True
+
+    res["resumed"] = resumed
+    return res
 
 
 def _load_tailored_for_job(job: JobRecord) -> Optional[TailoredResumeData]:

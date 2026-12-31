@@ -8,8 +8,8 @@ from typing import Any, Optional
 
 from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
 
-from backend.automation.base import FieldResolver, dismiss_cookie_banners, extract_job_details, save_screenshot, try_click_apply_button
-from backend.automation.detector import detect_platform
+from backend.automation.base import FieldResolver, dismiss_cookie_banners, extract_job_details, find_first_visible, save_screenshot, try_click_apply_button
+from backend.automation.detector import detect_captcha_or_block, detect_login_wall, detect_platform
 from backend.automation.generic_ats import run_generic_ats_flow
 from backend.automation.workday import AutomationOutcome, run_workday_flow
 from backend.config import BROWSER_PROFILE_DIR, RESUMES_DIR, TAILORED_DIR, is_cloud_mode
@@ -258,6 +258,15 @@ class AutomationManager:
             resume_pdf_path: Optional[Path] = (
                 Path(job.tailored_resume_pdf_path) if job.tailored_resume_pdf_path else None
             )
+            if resume_pdf_path and not resume_pdf_path.exists():
+                cached_job_pdf = self.db.get_job_resume_pdf(job.id)
+                if cached_job_pdf:
+                    TAILORED_DIR.mkdir(parents=True, exist_ok=True)
+                    restored = TAILORED_DIR / resume_pdf_path.name
+                    restored.write_bytes(cached_job_pdf)
+                    resume_pdf_path = restored
+                    job.tailored_resume_pdf_path = str(restored)
+                    self._emit_job(job)
 
             if not resume_pdf_path or not resume_pdf_path.exists():
                 job.status = JobStatus.TAILORING
@@ -333,6 +342,12 @@ class AutomationManager:
                         llm=llm,
                     )
                     ok, compile_err, compiler = compile_latex_to_pdf(tailored_tex, pdf_path)
+                    if not ok:
+                        cached_compiled = self.db.get_compiled_tex_pdf(tailored_tex)
+                        if cached_compiled:
+                            pdf_path.write_bytes(cached_compiled)
+                            compiler = "cached-pdflatex"
+                            ok = True
                     if not ok and llm and llm.is_configured:
                         # Retry deterministic LaTeX if LLM-edited LaTeX failed compilation
                         det_tex, det_notes = tailor_latex_deterministic(
@@ -358,7 +373,9 @@ class AutomationManager:
                     saved_tex_path = str(tex_path)
 
                     if ok:
-                        self.db.save_job_resume_pdf(job.id, pdf_path.read_bytes())
+                        pdf_bytes_out = pdf_path.read_bytes()
+                        self.db.save_job_resume_pdf(job.id, pdf_bytes_out)
+                        self.db.save_compiled_tex_pdf(tailored_tex, pdf_bytes_out)
                         source_mode = "latex_tailored"
                     elif master_pdf_bytes:
                         pdf_path.write_bytes(master_pdf_bytes)
@@ -541,12 +558,13 @@ class AutomationManager:
     async def get_paused_browser_status(self, job_id: str) -> dict[str, Any]:
         page = self._paused_pages.get(job_id)
         if not page or page.is_closed():
-            return {"has_live_session": False, "current_url": "", "title": ""}
+            return {"has_live_session": False, "current_url": "", "title": "", "is_login_wall": False}
         try:
             title = await page.title()
         except Exception:
             title = ""
-        return {"has_live_session": True, "current_url": page.url, "title": title}
+        is_login = bool(await detect_login_wall(page))
+        return {"has_live_session": True, "current_url": page.url, "title": title, "is_login_wall": is_login}
 
     async def capture_paused_screenshot(self, job_id: str) -> Optional[bytes]:
         page = self._paused_pages.get(job_id)
@@ -592,9 +610,222 @@ class AutomationManager:
             await page.mouse.wheel(0, delta_y)
             await page.wait_for_timeout(250)
 
-        shot = await save_screenshot(page, job_id, "remote_live")
+        shot = await save_screenshot(page, job_id, "remote_live", db=self.db)
         job = self.db.get_job(job_id)
         if job and shot:
             job.screenshot_path = shot
             self._emit_job(job)
         return {"ok": True, "current_url": page.url}
+
+    async def signin_paused_browser(
+        self,
+        job_id: str,
+        email: str,
+        password: str,
+        create_account: bool = False,
+    ) -> dict[str, Any]:
+        page = self._paused_pages.get(job_id)
+        if not page or page.is_closed():
+            raise RuntimeError("No active paused browser tab for this job.")
+        clean_email = (email or "").strip()
+        if not clean_email or not password:
+            raise ValueError("Both email and password are required to sign in.")
+
+        await dismiss_cookie_banners(page)
+
+        # Handle multi-option Workday auth screen ('Sign in with Apple / Google / Sign in with email')
+        email_chooser = await find_first_visible(
+            page,
+            'button:has-text("Sign in with email"), a:has-text("Sign in with email"), '
+            'button:has-text("Continue with email"), a:has-text("Continue with email")',
+        )
+        if email_chooser is not None:
+            try:
+                await email_chooser.click()
+                await page.wait_for_timeout(1200)
+            except Exception:
+                pass
+
+        if create_account:
+            ca_link = await find_first_visible(
+                page,
+                '[data-automation-id="createAccountLink"], button:has-text("Create Account"), a:has-text("Create Account")',
+            )
+            if ca_link is not None:
+                try:
+                    await ca_link.click()
+                    await page.wait_for_timeout(900)
+                except Exception:
+                    pass
+
+        email_selectors = [
+            'input[data-automation-id="email"]:not([data-automation-id="beecatcher"])',
+            'input[type="email"]:not([data-automation-id="beecatcher"])',
+            'input[name*="email" i]:not([data-automation-id="beecatcher"])',
+            'input[autocomplete="email"]:not([data-automation-id="beecatcher"])',
+            'input[autocomplete="username"]:not([data-automation-id="beecatcher"])',
+        ]
+        email_loc = None
+        for sel in email_selectors:
+            email_loc = await find_first_visible(page, sel)
+            if email_loc is not None:
+                break
+        if email_loc is None:
+            shot = await save_screenshot(page, job_id, "signin_no_email", db=self.db)
+            return {
+                "ok": False,
+                "signed_in": False,
+                "verification_needed": False,
+                "error_message": "Could not find an email input box on the current page. Check Live Browser below.",
+                "current_url": page.url,
+                "screenshot_path": shot,
+            }
+
+        await email_loc.click()
+        await email_loc.fill(clean_email)
+        await email_loc.dispatch_event("change")
+
+        pw_locs = page.locator('input[data-automation-id="password"], input[type="password"]')
+        pw_count = await pw_locs.count()
+        filled_pw = 0
+        for idx in range(pw_count):
+            cand = pw_locs.nth(idx)
+            try:
+                if await cand.is_visible(timeout=200):
+                    await cand.click()
+                    await cand.fill(password)
+                    await cand.dispatch_event("change")
+                    filled_pw += 1
+                    if not create_account:
+                        break
+            except Exception:
+                continue
+
+        if filled_pw == 0:
+            shot = await save_screenshot(page, job_id, "signin_no_pw", db=self.db)
+            return {
+                "ok": False,
+                "signed_in": False,
+                "verification_needed": False,
+                "error_message": "Could not find a password input box on the current page. Check Live Browser below.",
+                "current_url": page.url,
+                "screenshot_path": shot,
+            }
+
+        if create_account:
+            verify_loc = await find_first_visible(page, 'input[data-automation-id="verifyPassword"]')
+            if verify_loc is not None:
+                try:
+                    await verify_loc.click()
+                    await verify_loc.fill(password)
+                except Exception:
+                    pass
+            cb_loc = await find_first_visible(page, 'input[data-automation-id="createAccountCheckbox"]')
+            if cb_loc is not None:
+                try:
+                    if not await cb_loc.is_checked():
+                        await cb_loc.check(force=True)
+                except Exception:
+                    pass
+
+        submit_selectors = (
+            [
+                '[data-automation-id="createAccountSubmitButton"]',
+                'button:has-text("Create Account"):not([data-automation-id="createAccountLink"]):not([data-automation-id="utilityButtonSignIn"])',
+                '[data-automation-id="signInContent"] button[type="submit"]',
+            ]
+            if create_account
+            else [
+                '[data-automation-id="signInSubmitButton"]',
+                '[data-automation-id="signInContent"] button[type="submit"]',
+                'form button[type="submit"]',
+                'button:has-text("Sign In"):not([data-automation-id="utilityButtonSignIn"])',
+                'button:has-text("Log In")',
+            ]
+        )
+        submit_loc = None
+        for sel in submit_selectors:
+            submit_loc = await find_first_visible(page, sel)
+            if submit_loc is not None:
+                break
+
+        if submit_loc is not None:
+            try:
+                await submit_loc.click(timeout=2500)
+            except Exception:
+                try:
+                    await submit_loc.click(force=True, timeout=2500)
+                except Exception:
+                    await page.keyboard.press("Enter")
+        else:
+            await page.keyboard.press("Enter")
+
+        # Wait for login transition, error, CAPTCHA, or email verification screen
+        for _ in range(5):
+            await page.wait_for_timeout(700)
+            if not await detect_login_wall(page):
+                break
+
+        captcha_msg = await detect_captcha_or_block(page)
+        login_still = await detect_login_wall(page)
+        err_and_verify = await page.evaluate(
+            """() => {
+                const isVis = (el) => {
+                    const s = window.getComputedStyle(el);
+                    return s.display !== 'none' && s.visibility !== 'hidden' && (el.offsetWidth > 0 || el.offsetHeight > 0);
+                };
+                const errNodes = Array.from(document.querySelectorAll('[data-automation-id="errorMessage"], [role="alert"], .error-message, [data-automation-id="formValidationError"]'));
+                const errs = errNodes.filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
+                const txt = (document.body?.innerText || '').toLowerCase();
+                const verify = txt.includes('verification code') || txt.includes('verify your account') || txt.includes('check your email') || txt.includes('verify your email');
+                return { err: errs[0] || '', verify };
+            }"""
+        )
+        shot = await save_screenshot(page, job_id, "signin_attempt", db=self.db)
+        job = self.db.get_job(job_id)
+        if job and shot:
+            job.screenshot_path = shot
+            job.logs.append(JobLogEntry(level="info", message="Submitted portal sign-in credentials."))
+            self._emit_job(job)
+
+        portal_err = str(err_and_verify.get("err") or "").strip()
+        needs_verify = bool(err_and_verify.get("verify"))
+        if captcha_msg:
+            return {
+                "ok": True,
+                "signed_in": False,
+                "verification_needed": False,
+                "error_message": captcha_msg,
+                "current_url": page.url,
+            }
+        if needs_verify:
+            return {
+                "ok": True,
+                "signed_in": False,
+                "verification_needed": True,
+                "error_message": "Account created/verification required: check your email or enter verification in Live Browser below, then click Resume Automation.",
+                "current_url": page.url,
+            }
+        if portal_err:
+            return {
+                "ok": True,
+                "signed_in": False,
+                "verification_needed": False,
+                "error_message": portal_err,
+                "current_url": page.url,
+            }
+        if login_still:
+            return {
+                "ok": True,
+                "signed_in": False,
+                "verification_needed": False,
+                "error_message": "Still on Sign-In screen. Verify your email/password (or toggle Create Account), then try again or inspect Live Browser below.",
+                "current_url": page.url,
+            }
+        return {
+            "ok": True,
+            "signed_in": True,
+            "verification_needed": False,
+            "error_message": "",
+            "current_url": page.url,
+        }
