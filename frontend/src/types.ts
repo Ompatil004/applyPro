@@ -100,6 +100,8 @@ export interface MasterProfile {
   certifications: CertificationEntry[];
   base_resume_filename?: string | null;
   base_resume_raw_text: string;
+  base_resume_latex?: string;
+  has_master_pdf?: boolean;
   updated_at: string;
 }
 
@@ -209,6 +211,8 @@ export interface JobRecord {
   tailoring_notes: string[];
   tailored_resume_json_path?: string | null;
   tailored_resume_pdf_path?: string | null;
+  tailored_resume_tex_path?: string | null;
+  resume_source_mode?: string;
   pre_submit_screenshot_path?: string | null;
   screenshot_path?: string | null;
   submitted_url?: string;

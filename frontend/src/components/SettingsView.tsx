@@ -226,7 +226,7 @@ export function SettingsView({ settings, onSettingsUpdated, onOpenConnect }: Pro
           </label>
           <label className="toggle-row">
             <input type="checkbox" checked={defaultTailor} onChange={(e) => setDefaultTailor(e.target.checked)} />
-            <span>Auto-tailor resume PDF by default for every link</span>
+            <span>Auto-tailor resume using LaTeX by default (leave unchecked to apply with exact Master PDF)</span>
           </label>
 
           <div className="grid-2">

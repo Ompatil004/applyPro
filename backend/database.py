@@ -484,11 +484,15 @@ class Database:
     def get_profile(self) -> MasterProfile:
         raw = self._store.kv_get("master_profile")
         if not raw:
-            return MasterProfile()
-        return MasterProfile.model_validate_json(raw)
+            prof = MasterProfile()
+        else:
+            prof = MasterProfile.model_validate_json(raw)
+        prof.has_master_pdf = bool(self._store.kv_get("master_resume_pdf"))
+        return prof
 
     def save_profile(self, profile: MasterProfile) -> MasterProfile:
         profile.updated_at = utc_now_iso()
+        profile.has_master_pdf = bool(self._store.kv_get("master_resume_pdf"))
         self._store.kv_set("master_profile", profile.model_dump_json(), profile.updated_at)
         return profile
 
@@ -520,6 +524,43 @@ class Database:
             return base64.b64decode(raw)
         except Exception:
             return None
+
+    def save_master_resume_pdf(self, pdf_bytes: bytes, filename: str = "master_resume.pdf") -> None:
+        encoded = base64.b64encode(pdf_bytes).decode("ascii")
+        now = utc_now_iso()
+        self._store.kv_set("master_resume_pdf", encoded, now)
+        self._store.kv_set("master_resume_pdf_name", filename, now)
+
+    def get_master_resume_pdf(self) -> Optional[bytes]:
+        raw = self._store.kv_get("master_resume_pdf")
+        if not raw:
+            return None
+        try:
+            return base64.b64decode(raw)
+        except Exception:
+            return None
+
+    def get_master_resume_pdf_name(self) -> str:
+        return self._store.kv_get("master_resume_pdf_name") or "master_resume.pdf"
+
+    def save_job_resume_pdf(self, job_id: str, pdf_bytes: bytes) -> None:
+        encoded = base64.b64encode(pdf_bytes).decode("ascii")
+        self._store.kv_set(f"job_pdf:{job_id}", encoded, utc_now_iso())
+
+    def get_job_resume_pdf(self, job_id: str) -> Optional[bytes]:
+        raw = self._store.kv_get(f"job_pdf:{job_id}")
+        if not raw:
+            return None
+        try:
+            return base64.b64decode(raw)
+        except Exception:
+            return None
+
+    def save_job_resume_tex(self, job_id: str, tex_source: str) -> None:
+        self._store.kv_set(f"job_tex:{job_id}", tex_source, utc_now_iso())
+
+    def get_job_resume_tex(self, job_id: str) -> Optional[str]:
+        return self._store.kv_get(f"job_tex:{job_id}")
 
     def list_qa(self) -> list[QAEntry]:
         return [QAEntry(**row) for row in self._store.qa_list()]
@@ -596,6 +637,8 @@ class Database:
 
     def delete_job(self, job_id: str) -> bool:
         self._store.kv_delete(f"tailored:{job_id}")
+        self._store.kv_delete(f"job_pdf:{job_id}")
+        self._store.kv_delete(f"job_tex:{job_id}")
         return self._store.job_delete(job_id)
 
     def reset_stuck_jobs_on_startup(self) -> None:

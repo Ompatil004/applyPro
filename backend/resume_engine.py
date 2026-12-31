@@ -68,9 +68,12 @@ _jinja_env = Environment(
 def extract_text_from_resume(file_bytes: bytes, filename: str) -> str:
     lower = filename.lower()
     if lower.endswith(".pdf"):
-        reader = PdfReader(io.BytesIO(file_bytes))
-        pages = [page.extract_text() or "" for page in reader.pages]
-        return "\n".join(pages).strip()
+        try:
+            reader = PdfReader(io.BytesIO(file_bytes))
+            pages = [page.extract_text() or "" for page in reader.pages]
+            return "\n".join(pages).strip()
+        except Exception:
+            return ""
     if lower.endswith(".docx"):
         doc = DocxDocument(io.BytesIO(file_bytes))
         parts: list[str] = [p.text for p in doc.paragraphs if p.text.strip()]
@@ -236,6 +239,8 @@ async def parse_resume_to_profile(
             certifications=certs or base.certifications,
             base_resume_filename=filename,
             base_resume_raw_text=raw_text,
+            base_resume_latex=base.base_resume_latex,
+            has_master_pdf=base.has_master_pdf,
         )
     except Exception:
         return base

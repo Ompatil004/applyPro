@@ -284,7 +284,11 @@ export function DashboardView({
                 onChange={(e) => setTailorResume(e.target.checked)}
               />
               <Sparkles size={15} color="#4f46e5" />
-              <span>Auto-update & tailor resume to JD</span>
+              <span>
+                {profile?.base_resume_latex?.trim()
+                  ? "Auto-update & tailor resume using LaTeX (off = exact Master PDF)"
+                  : "Auto-update & tailor resume to JD (off = exact Master PDF)"}
+              </span>
             </label>
             <label className="toggle-row">
               <input
@@ -634,18 +638,24 @@ export function DashboardView({
                 </div>
               )}
 
-              {/* Tailored Resume Summary */}
+              {/* Tailored / Attached Resume Summary */}
               {selectedJob.tailored_resume_pdf_path && (
                 <div style={{ border: "1px solid var(--border)", borderRadius: 10, padding: 14, background: "var(--surface-muted)", display: "flex", flexDirection: "column", gap: 10 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <FileText size={18} color="#4f46e5" />
-                      <strong>Tailored Resume</strong>
+                      <strong>
+                        {selectedJob.resume_source_mode === "master_pdf"
+                          ? "Master Resume PDF"
+                          : selectedJob.resume_source_mode === "latex_tailored"
+                          ? "LaTeX Tailored Resume"
+                          : "Tailored Resume"}
+                      </strong>
                       <span className="chip chip-match">ATS Match: {selectedJob.match_score}%</span>
                     </div>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                       <button className="btn btn-secondary btn-sm" onClick={() => setResumeModalJobId(selectedJob.id)}>
-                        <Eye size={14} /> Preview Resume
+                        <Eye size={14} /> Preview PDF
                       </button>
                       <a
                         className="btn btn-secondary btn-sm"
@@ -655,6 +665,16 @@ export function DashboardView({
                       >
                         <FileDown size={14} /> PDF
                       </a>
+                      {selectedJob.tailored_resume_tex_path && (
+                        <a
+                          className="btn btn-secondary btn-sm"
+                          href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/resume-tex`}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          <FileDown size={14} /> .tex
+                        </a>
+                      )}
                       <a
                         className="btn btn-secondary btn-sm"
                         href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/resume-docx`}
@@ -896,33 +916,57 @@ export function DashboardView({
       )}
 
       {/* Resume Preview Modal */}
-      {resumeModalJobId && (
-        <div className="modal-backdrop" onClick={() => setResumeModalJobId(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div style={{ padding: "12px 18px", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong>Tailored Resume Preview</strong>
-              <div style={{ display: "flex", gap: 8 }}>
-                <a
-                  className="btn btn-primary btn-sm"
-                  href={`/api/jobs/${encodeURIComponent(resumeModalJobId)}/resume-pdf`}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  <FileDown size={14} /> Download PDF
-                </a>
-                <button className="btn btn-secondary btn-sm" onClick={() => setResumeModalJobId(null)}>
-                  Close
-                </button>
+      {resumeModalJobId && (() => {
+        const modalJob = jobs.find((j) => j.id === resumeModalJobId);
+        const usePdfFrame = modalJob?.resume_source_mode === "master_pdf" || modalJob?.resume_source_mode === "latex_tailored";
+        return (
+          <div className="modal-backdrop" onClick={() => setResumeModalJobId(null)}>
+            <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+              <div style={{ padding: "12px 18px", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                <strong>
+                  {modalJob?.resume_source_mode === "master_pdf"
+                    ? "Master Resume PDF Preview"
+                    : modalJob?.resume_source_mode === "latex_tailored"
+                    ? "LaTeX Tailored Resume Preview"
+                    : "Tailored Resume Preview"}
+                </strong>
+                <div style={{ display: "flex", gap: 8 }}>
+                  {modalJob?.tailored_resume_tex_path && (
+                    <a
+                      className="btn btn-secondary btn-sm"
+                      href={`/api/jobs/${encodeURIComponent(resumeModalJobId)}/resume-tex`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <FileDown size={14} /> Download .tex
+                    </a>
+                  )}
+                  <a
+                    className="btn btn-primary btn-sm"
+                    href={`/api/jobs/${encodeURIComponent(resumeModalJobId)}/resume-pdf`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    <FileDown size={14} /> Download PDF
+                  </a>
+                  <button className="btn btn-secondary btn-sm" onClick={() => setResumeModalJobId(null)}>
+                    Close
+                  </button>
+                </div>
               </div>
+              <iframe
+                title="Resume Preview"
+                src={
+                  usePdfFrame
+                    ? `/api/jobs/${encodeURIComponent(resumeModalJobId)}/resume-pdf`
+                    : `/api/jobs/${encodeURIComponent(resumeModalJobId)}/resume-html`
+                }
+                style={{ width: "100%", flex: 1, border: "none" }}
+              />
             </div>
-            <iframe
-              title="Tailored Resume"
-              src={`/api/jobs/${encodeURIComponent(resumeModalJobId)}/resume-html`}
-              style={{ width: "100%", flex: 1, border: "none" }}
-            />
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Zoomed Screenshot Modal */}
       {zoomedShotUrl && (

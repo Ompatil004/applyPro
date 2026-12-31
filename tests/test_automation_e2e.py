@@ -807,3 +807,133 @@ def test_fastapi_api_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         html_resp = client.get(f"/api/jobs/{job_rec.id}/resume-html")
         assert html_resp.status_code == 200
         assert "Full-Stack Engineer" in html_resp.text
+
+        # Master PDF + LaTeX upload, test-compile endpoint, and preview-tailor LaTeX mode
+        import io
+        from pypdf import PdfWriter
+
+        buf = io.BytesIO()
+        pw = PdfWriter()
+        pw.add_blank_page(width=200, height=200)
+        pw.write(buf)
+        pdf_bytes = buf.getvalue()
+
+        up_pdf = client.post(
+            "/api/profile/upload-resume",
+            files={"file": ("master_resume.pdf", pdf_bytes, "application/pdf")},
+        )
+        assert up_pdf.status_code == 200
+        assert up_pdf.json()["has_master_pdf"] is True
+        got_master_pdf = client.get("/api/profile/master-pdf")
+        assert got_master_pdf.status_code == 200
+        assert got_master_pdf.content == pdf_bytes
+
+        sample_tex = r"""\documentclass[10.5pt,a4paper]{article}
+\begin{document}
+\section{SUMMARY}
+Developer using Python and React, seeking a software engineering role.
+\section{TECHNICAL SKILLS}
+\textbf{Languages:} Java, Python, SQL
+\end{document}"""
+        up_tex = client.post(
+            "/api/profile/upload-latex",
+            files={"file": ("resume.tex", sample_tex.encode("utf-8"), "application/x-tex")},
+        )
+        assert up_tex.status_code == 200
+        assert "\\documentclass" in up_tex.json()["base_resume_latex"]
+
+        prev_tex = client.post(
+            "/api/resumes/preview-tailor",
+            json={
+                "job_title": "Python Backend Developer",
+                "company": "BetaCo",
+                "job_description": "Need Python and SQL experience.",
+            },
+        )
+        assert prev_tex.status_code == 200
+        prev_body = prev_tex.json()
+        assert prev_body["latex_mode"] is True
+        assert "Python Backend Developer" in prev_body["tailored_latex"]
+        assert "Python, SQL, Java" in prev_body["tailored_latex"]
+
+        # Exact Master PDF mode vs LaTeX tailored mode in database/job download endpoints
+        job_master = JobRecord(url="https://example.com/job/master", title="SWE", tailor_resume=False, resume_source_mode="master_pdf")
+        test_db.save_job(job_master)
+        test_db.save_job_resume_pdf(job_master.id, pdf_bytes)
+        dl_master = client.get(f"/api/jobs/{job_master.id}/resume-pdf")
+        assert dl_master.status_code == 200
+        assert dl_master.content == pdf_bytes
+
+        job_latex = JobRecord(url="https://example.com/job/latex", title="Python Dev", tailor_resume=True, resume_source_mode="latex_tailored")
+        test_db.save_job(job_latex)
+        test_db.save_job_resume_tex(job_latex.id, prev_body["tailored_latex"])
+        dl_tex = client.get(f"/api/jobs/{job_latex.id}/resume-tex")
+        assert dl_tex.status_code == 200
+        assert "Python Backend Developer" in dl_tex.text
+
+
+@pytest.mark.asyncio
+async def test_runner_master_pdf_vs_latex_tailor_modes(
+    tmp_path: Path, mock_server_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import backend.config as cfg_mod
+    import backend.automation.base as base_mod
+    import backend.automation.runner as runner_mod
+    import backend.latex_engine as latex_mod
+    from backend.models import JobRecord
+
+    monkeypatch.setattr(base_mod, "SCREENSHOTS_DIR", tmp_path / "screenshots")
+    monkeypatch.setattr(runner_mod, "RESUMES_DIR", tmp_path / "resumes")
+    monkeypatch.setattr(runner_mod, "TAILORED_DIR", tmp_path / "tailored")
+    monkeypatch.setattr(cfg_mod, "BROWSER_PROFILE_DIR", tmp_path / "browser")
+    monkeypatch.setattr(runner_mod, "BROWSER_PROFILE_DIR", tmp_path / "browser")
+
+    db = Database(db_path=tmp_path / "modes.db")
+    profile = _build_profile()
+    profile.base_resume_filename = "Om_Master.pdf"
+    profile.base_resume_latex = r"""\documentclass[10.5pt,a4paper]{article}
+\begin{document}
+\section{SUMMARY}
+Engineer building web applications, seeking a software engineering role.
+\section{TECHNICAL SKILLS}
+\textbf{Languages:} Java, Python, SQL
+\end{document}"""
+    db.save_profile(profile)
+
+    exact_master_pdf = b"%PDF-1.4\n%EXACT_MASTER_BYTES\n" + b"M" * 200 + b"\n%%EOF"
+    db.save_master_resume_pdf(exact_master_pdf, "Om_Master.pdf")
+
+    # 1. tailor_resume=False uses exact Master PDF bytes untouched
+    mgr = runner_mod.AutomationManager(db)
+    job_exact = JobRecord(url=f"{mock_server_url}/greenhouse", auto_submit=True, tailor_resume=False)
+    db.save_job(job_exact)
+    await mgr._execute_job(job_exact.id, {}, None)
+    loaded_exact = db.get_job(job_exact.id)
+    assert loaded_exact is not None
+    assert loaded_exact.resume_source_mode == "master_pdf"
+    assert db.get_job_resume_pdf(job_exact.id) == exact_master_pdf
+    assert loaded_exact.status == JobStatus.SUBMITTED
+
+    # 2. tailor_resume=True compiles tailored LaTeX into PDF
+    compiled_latex_pdf = b"%PDF-1.4\n%COMPILED_LATEX_TAILORED\n" + b"L" * 200 + b"\n%%EOF"
+
+    def _fake_compile(tex_source: str, output_pdf_path: Path, timeout_s: int = 45):
+        output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        output_pdf_path.write_bytes(compiled_latex_pdf)
+        return True, "", "pdflatex"
+
+    monkeypatch.setattr(runner_mod, "compile_latex_to_pdf", _fake_compile)
+    monkeypatch.setattr(latex_mod, "compile_latex_to_pdf", _fake_compile)
+
+    job_tex = JobRecord(url=f"{mock_server_url}/greenhouse", auto_submit=True, tailor_resume=True)
+    db.save_job(job_tex)
+    await mgr._execute_job(job_tex.id, {}, None)
+    await mgr.shutdown()
+
+    loaded_tex = db.get_job(job_tex.id)
+    assert loaded_tex is not None
+    assert loaded_tex.resume_source_mode == "latex_tailored"
+    assert db.get_job_resume_pdf(job_tex.id) == compiled_latex_pdf
+    saved_tex = db.get_job_resume_tex(job_tex.id) or ""
+    assert "\\textbf{Languages:}" in saved_tex
+    assert loaded_tex.status == JobStatus.SUBMITTED

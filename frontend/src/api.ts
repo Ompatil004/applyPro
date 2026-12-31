@@ -70,6 +70,23 @@ export const api = {
       body: form,
     });
   },
+  uploadLatex: async (file: File): Promise<MasterProfile> => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<MasterProfile>("/api/profile/upload-latex", {
+      method: "POST",
+      body: form,
+    });
+  },
+  testCompileLatex: (latex: string) =>
+    request<{ ok: boolean; compiler: string; compiler_available: boolean; error: string; pdf_base64: string }>(
+      "/api/profile/test-latex",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ latex }),
+      }
+    ),
 
   listQA: () => request<QAEntry[]>("/api/qa"),
   upsertQA: (payload: { question_pattern: string; answer: string; category: string }) =>
@@ -97,7 +114,16 @@ export const api = {
     ),
 
   previewTailor: (payload: { job_title: string; company: string; job_description: string }) =>
-    request<{ tailored: TailoredResumeData; html: string }>("/api/resumes/preview-tailor", {
+    request<{
+      tailored: TailoredResumeData;
+      html: string;
+      latex_mode?: boolean;
+      tailored_latex?: string;
+      compiler_available?: boolean;
+      compile_ok?: boolean;
+      compile_error?: string;
+      pdf_base64?: string;
+    }>("/api/resumes/preview-tailor", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),

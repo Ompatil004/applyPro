@@ -123,6 +123,8 @@ class MasterProfile(BaseModel):
     certifications: list[CertificationEntry] = Field(default_factory=list)
     base_resume_filename: Optional[str] = None
     base_resume_raw_text: str = ""
+    base_resume_latex: str = ""
+    has_master_pdf: bool = False
     updated_at: str = Field(default_factory=utc_now_iso)
 
 
@@ -149,7 +151,7 @@ class AppSettings(BaseModel):
     use_system_chrome: bool = True
     slow_mo_ms: int = 80
     default_auto_submit: bool = True
-    default_tailor_resume: bool = True
+    default_tailor_resume: bool = False
     confidence_threshold: float = 0.78
     pin_enabled: bool = False
     pin_hash: str = ""
@@ -164,7 +166,7 @@ class AppSettingsUpdate(BaseModel):
     use_system_chrome: bool = True
     slow_mo_ms: int = 80
     default_auto_submit: bool = True
-    default_tailor_resume: bool = True
+    default_tailor_resume: bool = False
     confidence_threshold: float = 0.78
     pin_enabled: Optional[bool] = None
     new_pin: str = ""
@@ -181,7 +183,7 @@ class AppSettingsPublic(BaseModel):
     use_system_chrome: bool = True
     slow_mo_ms: int = 80
     default_auto_submit: bool = True
-    default_tailor_resume: bool = True
+    default_tailor_resume: bool = False
     confidence_threshold: float = 0.78
     pin_enabled: bool = False
     has_pin: bool = False
@@ -257,6 +259,8 @@ class JobRecord(BaseModel):
     tailoring_notes: list[str] = Field(default_factory=list)
     tailored_resume_json_path: Optional[str] = None
     tailored_resume_pdf_path: Optional[str] = None
+    tailored_resume_tex_path: Optional[str] = None
+    resume_source_mode: str = ""
     pre_submit_screenshot_path: Optional[str] = None
     screenshot_path: Optional[str] = None
     submitted_url: str = ""

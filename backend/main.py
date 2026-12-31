@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import AsyncGenerator
 
-from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -28,6 +30,7 @@ from backend.auth import (
 from backend.automation.runner import AutomationManager
 from backend.config import FRONTEND_DIST_DIR, RESUMES_DIR, SCREENSHOTS_DIR, TAILORED_DIR, ensure_directories, is_cloud_mode
 from backend.database import Database
+from backend.latex_engine import compile_latex_to_pdf, find_latex_compiler, strip_latex_to_text, tailor_latex_resume
 from backend.llm_client import LLMClient
 from backend.models import (
     AppSettings,
@@ -222,15 +225,28 @@ async def update_profile(profile: MasterProfile) -> MasterProfile:
 
 @app.get("/api/backup")
 async def export_backup() -> dict[str, object]:
+    master_pdf = db.get_master_resume_pdf()
     return {
         "version": 1,
         "profile": db.get_profile().model_dump(),
         "qa_bank": [q.model_dump() for q in db.list_qa()],
+        "master_pdf_base64": base64.b64encode(master_pdf).decode("ascii") if master_pdf else "",
+        "master_pdf_filename": db.get_master_resume_pdf_name() if master_pdf else "",
     }
 
 
 @app.post("/api/backup")
 async def restore_backup(payload: dict[str, object]) -> dict[str, object]:
+    master_pdf_b64 = payload.get("master_pdf_base64")
+    if isinstance(master_pdf_b64, str) and master_pdf_b64.strip():
+        try:
+            pdf_bytes = base64.b64decode(master_pdf_b64)
+            pdf_name = Path(str(payload.get("master_pdf_filename") or "master_resume.pdf")).name
+            db.save_master_resume_pdf(pdf_bytes, pdf_name)
+            RESUMES_DIR.mkdir(parents=True, exist_ok=True)
+            (RESUMES_DIR / pdf_name).write_bytes(pdf_bytes)
+        except Exception:
+            pass
     if "profile" in payload and isinstance(payload["profile"], dict):
         prof = MasterProfile.model_validate(payload["profile"])
         db.save_profile(prof)
@@ -256,14 +272,82 @@ async def upload_base_resume(file: UploadFile = File(...)) -> MasterProfile:
     saved_path = RESUMES_DIR / safe_name
     saved_path.write_bytes(content)
 
+    existing = db.get_profile()
+    lower = safe_name.lower()
+
+    if lower.endswith(".tex"):
+        tex_src = content.decode("utf-8", errors="ignore")
+        raw_text = strip_latex_to_text(tex_src)
+        existing.base_resume_latex = tex_src
+        llm = LLMClient(db.get_settings())
+        parsed = await parse_resume_to_profile(raw_text, existing.base_resume_filename or safe_name, llm=llm, existing=existing)
+        parsed.base_resume_latex = tex_src
+        return db.save_profile(parsed)
+
+    if lower.endswith(".pdf"):
+        db.save_master_resume_pdf(content, safe_name)
+
     raw_text = extract_text_from_resume(content, safe_name)
     if not raw_text:
+        if lower.endswith(".pdf"):
+            existing.base_resume_filename = safe_name
+            return db.save_profile(existing)
         raise HTTPException(status_code=400, detail="Could not extract readable text from resume file.")
 
-    existing = db.get_profile()
     llm = LLMClient(db.get_settings())
     parsed = await parse_resume_to_profile(raw_text, safe_name, llm=llm, existing=existing)
     return db.save_profile(parsed)
+
+
+@app.get("/api/profile/master-pdf")
+async def get_master_resume_pdf() -> Response:
+    profile = db.get_profile()
+    pdf_bytes = db.get_master_resume_pdf()
+    fname = db.get_master_resume_pdf_name() or profile.base_resume_filename or "master_resume.pdf"
+    if not pdf_bytes and profile.base_resume_filename:
+        cand = RESUMES_DIR / Path(profile.base_resume_filename).name
+        if cand.exists() and cand.suffix.lower() == ".pdf":
+            pdf_bytes = cand.read_bytes()
+    if not pdf_bytes:
+        raise HTTPException(status_code=404, detail="No Master Resume PDF stored yet.")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{Path(fname).name}"'},
+    )
+
+
+@app.post("/api/profile/upload-latex", response_model=MasterProfile)
+async def upload_master_latex(file: UploadFile = File(...)) -> MasterProfile:
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Missing filename.")
+    content = await file.read()
+    tex_src = content.decode("utf-8", errors="ignore").strip()
+    if not tex_src:
+        raise HTTPException(status_code=400, detail="Uploaded LaTeX file is empty.")
+    profile = db.get_profile()
+    profile.base_resume_latex = tex_src
+    if not profile.base_resume_raw_text.strip():
+        profile.base_resume_raw_text = strip_latex_to_text(tex_src)
+    return db.save_profile(profile)
+
+
+@app.post("/api/profile/test-latex")
+async def test_compile_latex(payload: dict[str, str] = Body(default_factory=dict)) -> dict[str, object]:
+    tex_src = (payload.get("latex") or "").strip() or db.get_profile().base_resume_latex
+    if not tex_src.strip():
+        raise HTTPException(status_code=400, detail="No LaTeX code provided.")
+    with TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        out_pdf = Path(tmp) / "test_resume.pdf"
+        ok, err, compiler = compile_latex_to_pdf(tex_src, out_pdf)
+        pdf_b64 = base64.b64encode(out_pdf.read_bytes()).decode("ascii") if ok and out_pdf.exists() else ""
+    return {
+        "ok": ok,
+        "compiler": compiler or "",
+        "compiler_available": bool(find_latex_compiler()),
+        "error": err,
+        "pdf_base64": pdf_b64,
+    }
 
 
 # ---------------- Q&A Knowledge Base ----------------
@@ -378,6 +462,31 @@ async def test_llm_connection() -> dict[str, object]:
 async def preview_tailor_resume(req: TailorPreviewRequest) -> dict[str, object]:
     profile = db.get_profile()
     llm = LLMClient(db.get_settings())
+    if profile.base_resume_latex.strip():
+        tailored_tex, tailored = await tailor_latex_resume(
+            base_tex=profile.base_resume_latex,
+            profile=profile,
+            job_title=req.job_title,
+            company=req.company,
+            job_description=req.job_description,
+            llm=llm,
+        )
+        with TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            out_pdf = Path(tmp) / "preview_tailored.pdf"
+            ok, err, compiler = compile_latex_to_pdf(tailored_tex, out_pdf)
+            pdf_b64 = base64.b64encode(out_pdf.read_bytes()).decode("ascii") if ok and out_pdf.exists() else ""
+        html = render_resume_html(profile, tailored)
+        return {
+            "tailored": tailored.model_dump(),
+            "html": html,
+            "latex_mode": True,
+            "tailored_latex": tailored_tex,
+            "compiler_available": bool(compiler or find_latex_compiler()),
+            "compile_ok": ok,
+            "compile_error": err,
+            "pdf_base64": pdf_b64,
+        }
+
     tailored = await tailor_resume(
         profile=profile,
         job_title=req.job_title,
@@ -389,6 +498,12 @@ async def preview_tailor_resume(req: TailorPreviewRequest) -> dict[str, object]:
     return {
         "tailored": tailored.model_dump(),
         "html": html,
+        "latex_mode": False,
+        "tailored_latex": "",
+        "compiler_available": bool(find_latex_compiler()),
+        "compile_ok": False,
+        "compile_error": "",
+        "pdf_base64": "",
     }
 
 
@@ -442,6 +557,9 @@ async def rerun_job(job_id: str) -> JobRecord:
     job.pending_questions = []
     job.pre_submit_screenshot_path = None
     job.submitted_url = ""
+    job.tailored_resume_pdf_path = None
+    job.tailored_resume_tex_path = None
+    job.resume_source_mode = ""
     job.logs.append(JobLogEntry(level="info", message="Re-queued for automation run."))
     saved = db.save_job(job)
     await manager.enqueue_job(job.id)
@@ -534,18 +652,59 @@ def _load_tailored_for_job(job: JobRecord) -> Optional[TailoredResumeData]:
 
 
 @app.get("/api/jobs/{job_id}/resume-pdf")
-async def download_tailored_pdf(job_id: str) -> FileResponse:
+async def download_tailored_pdf(job_id: str) -> Response:
     job = db.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
     path = Path(job.tailored_resume_pdf_path) if job.tailored_resume_pdf_path else (TAILORED_DIR / f"{job.id}_resume.pdf")
-    if not path.exists():
-        tailored = _load_tailored_for_job(job)
-        if tailored is None:
-            raise HTTPException(status_code=404, detail="Tailored resume PDF not generated yet.")
-        html = render_resume_html(db.get_profile(), tailored)
-        await generate_resume_pdf(html, path, use_system_chrome=db.get_settings().use_system_chrome)
+    if path.exists():
+        return FileResponse(path, media_type="application/pdf", filename=path.name)
+    pdf_bytes = db.get_job_resume_pdf(job.id)
+    if pdf_bytes:
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'inline; filename="{path.name}"'},
+        )
+    tex_src = db.get_job_resume_tex(job.id)
+    if tex_src:
+        ok, _err, _compiler = compile_latex_to_pdf(tex_src, path)
+        if ok and path.exists():
+            return FileResponse(path, media_type="application/pdf", filename=path.name)
+    if job.resume_source_mode == "master_pdf":
+        master_bytes = db.get_master_resume_pdf()
+        if master_bytes:
+            return Response(
+                content=master_bytes,
+                media_type="application/pdf",
+                headers={"Content-Disposition": f'inline; filename="{path.name}"'},
+            )
+    tailored = _load_tailored_for_job(job)
+    if tailored is None:
+        raise HTTPException(status_code=404, detail="Resume PDF not generated yet.")
+    html = render_resume_html(db.get_profile(), tailored)
+    await generate_resume_pdf(html, path, use_system_chrome=db.get_settings().use_system_chrome)
     return FileResponse(path, media_type="application/pdf", filename=path.name)
+
+
+@app.get("/api/jobs/{job_id}/resume-tex")
+async def download_job_latex(job_id: str) -> Response:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    tex_src = ""
+    if job.tailored_resume_tex_path and Path(job.tailored_resume_tex_path).exists():
+        tex_src = Path(job.tailored_resume_tex_path).read_text(encoding="utf-8")
+    if not tex_src:
+        tex_src = db.get_job_resume_tex(job.id) or ""
+    if not tex_src:
+        raise HTTPException(status_code=404, detail="LaTeX source was not used for this job.")
+    fname = f"{job.id}_resume.tex"
+    return Response(
+        content=tex_src,
+        media_type="application/x-tex; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
 
 
 @app.get("/api/jobs/{job_id}/resume-docx")

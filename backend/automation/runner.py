@@ -12,8 +12,9 @@ from backend.automation.base import FieldResolver, extract_job_details, save_scr
 from backend.automation.detector import detect_platform
 from backend.automation.generic_ats import run_generic_ats_flow
 from backend.automation.workday import AutomationOutcome, run_workday_flow
-from backend.config import BROWSER_PROFILE_DIR, TAILORED_DIR, is_cloud_mode
+from backend.config import BROWSER_PROFILE_DIR, RESUMES_DIR, TAILORED_DIR, is_cloud_mode
 from backend.database import Database
+from backend.latex_engine import compile_latex_to_pdf, tailor_latex_deterministic, tailor_latex_resume
 from backend.llm_client import LLMClient
 from backend.models import JobLogEntry, JobRecord, JobStatus, QAEntry
 from backend.resume_engine import (
@@ -260,18 +261,28 @@ class AutomationManager:
 
             if not resume_pdf_path or not resume_pdf_path.exists():
                 job.status = JobStatus.TAILORING
-                job.logs.append(JobLogEntry(level="info", message="Analyzing job description & preparing tailored resume..."))
+                job.logs.append(JobLogEntry(level="info", message="Analyzing job description & preparing resume..."))
                 self._emit_job(job)
 
-                if job.tailor_resume:
-                    tailored = await tailor_resume(
-                        profile=profile,
-                        job_title=job.title,
-                        company=job.company,
-                        job_description=job.job_description,
-                        llm=llm,
-                    )
-                else:
+                slug = _slugify(f"{job.company}_{job.title}")
+                base_name = f"{job.id}_{slug}"
+                TAILORED_DIR.mkdir(parents=True, exist_ok=True)
+                json_path = TAILORED_DIR / f"{base_name}.json"
+                pdf_path = TAILORED_DIR / f"{base_name}.pdf"
+                docx_path = TAILORED_DIR / f"{base_name}.docx"
+                tex_path = TAILORED_DIR / f"{base_name}.tex"
+
+                # Recover stored Master PDF bytes if present
+                master_pdf_bytes: Optional[bytes] = self.db.get_master_resume_pdf()
+                if master_pdf_bytes is None and profile.base_resume_filename:
+                    cand_master = RESUMES_DIR / Path(profile.base_resume_filename).name
+                    if cand_master.exists() and cand_master.suffix.lower() == ".pdf":
+                        master_pdf_bytes = cand_master.read_bytes()
+
+                tailored = None
+                source_mode = ""
+
+                if not job.tailor_resume:
                     score, matched, missing = compute_match_score(profile, job.job_description, job.title)
                     tailored = await tailor_resume(
                         profile=profile,
@@ -283,25 +294,112 @@ class AutomationManager:
                     tailored.match_score = score
                     tailored.matched_keywords = matched
                     tailored.missing_keywords = missing
-                    tailored.tailoring_notes = ["Used Master Profile directly without keyword tailoring."]
 
-                slug = _slugify(f"{job.company}_{job.title}")
-                base_name = f"{job.id}_{slug}"
-                TAILORED_DIR.mkdir(parents=True, exist_ok=True)
-                json_path = TAILORED_DIR / f"{base_name}.json"
-                pdf_path = TAILORED_DIR / f"{base_name}.pdf"
-                docx_path = TAILORED_DIR / f"{base_name}.docx"
+                    if master_pdf_bytes:
+                        pdf_path.write_bytes(master_pdf_bytes)
+                        self.db.save_job_resume_pdf(job.id, master_pdf_bytes)
+                        if profile.base_resume_latex.strip():
+                            tex_path.write_text(profile.base_resume_latex, encoding="utf-8")
+                            self.db.save_job_resume_tex(job.id, profile.base_resume_latex)
+                            job.tailored_resume_tex_path = str(tex_path)
+                        tailored.tailoring_notes = [
+                            f"Used exact Master Resume PDF ({profile.base_resume_filename or 'master_resume.pdf'}) without tailoring."
+                        ]
+                        source_mode = "master_pdf"
+                    elif profile.base_resume_latex.strip():
+                        ok, err, compiler = compile_latex_to_pdf(profile.base_resume_latex, pdf_path)
+                        if ok:
+                            tex_path.write_text(profile.base_resume_latex, encoding="utf-8")
+                            self.db.save_job_resume_tex(job.id, profile.base_resume_latex)
+                            self.db.save_job_resume_pdf(job.id, pdf_path.read_bytes())
+                            job.tailored_resume_tex_path = str(tex_path)
+                            tailored.tailoring_notes = [f"Compiled Master LaTeX resume ({compiler}) without keyword changes."]
+                            source_mode = "master_pdf"
+                        else:
+                            tailored.tailoring_notes = [f"Master LaTeX compile skipped ({err}); used HTML PDF fallback."]
+                    else:
+                        tailored.tailoring_notes = ["No uploaded Master PDF found; generated PDF from Master Profile."]
 
+                elif profile.base_resume_latex.strip():
+                    # LaTeX-backed tailoring path
+                    tailored_tex, tailored = await tailor_latex_resume(
+                        base_tex=profile.base_resume_latex,
+                        profile=profile,
+                        job_title=job.title,
+                        company=job.company,
+                        job_description=job.job_description,
+                        llm=llm,
+                    )
+                    ok, compile_err, compiler = compile_latex_to_pdf(tailored_tex, pdf_path)
+                    if not ok and llm and llm.is_configured:
+                        # Retry deterministic LaTeX if LLM-edited LaTeX failed compilation
+                        det_tex, det_notes = tailor_latex_deterministic(
+                            profile.base_resume_latex, profile, job.title, job.company, job.job_description
+                        )
+                        ok_det, err_det, compiler = compile_latex_to_pdf(det_tex, pdf_path)
+                        if ok_det:
+                            tailored_tex = det_tex
+                            tailored.tailoring_notes = det_notes
+                            ok = True
+                        else:
+                            compile_err = err_det
+                    if not ok:
+                        # Try unmodified Master LaTeX before falling back
+                        ok_orig, _err_orig, compiler = compile_latex_to_pdf(profile.base_resume_latex, pdf_path)
+                        if ok_orig:
+                            tailored_tex = profile.base_resume_latex
+                            tailored.tailoring_notes = [f"Used original Master LaTeX compile fallback ({compile_err})."]
+                            ok = True
+
+                    tex_path.write_text(tailored_tex, encoding="utf-8")
+                    self.db.save_job_resume_tex(job.id, tailored_tex)
+                    job.tailored_resume_tex_path = str(tex_path)
+
+                    if ok:
+                        self.db.save_job_resume_pdf(job.id, pdf_path.read_bytes())
+                        source_mode = "latex_tailored"
+                    elif master_pdf_bytes:
+                        pdf_path.write_bytes(master_pdf_bytes)
+                        self.db.save_job_resume_pdf(job.id, master_pdf_bytes)
+                        source_mode = "master_pdf"
+                        job.logs.append(
+                            JobLogEntry(
+                                level="warning",
+                                message=f"LaTeX compiler unavailable or errored ({compile_err}); used Master PDF fallback.",
+                            )
+                        )
+                    else:
+                        job.logs.append(
+                            JobLogEntry(
+                                level="warning",
+                                message=f"LaTeX compile failed ({compile_err}); falling back to HTML resume PDF.",
+                            )
+                        )
+                else:
+                    tailored = await tailor_resume(
+                        profile=profile,
+                        job_title=job.title,
+                        company=job.company,
+                        job_description=job.job_description,
+                        llm=llm,
+                    )
+
+                assert tailored is not None
                 tailored_json = tailored.model_dump_json(indent=2)
                 json_path.write_text(tailored_json, encoding="utf-8")
                 self.db.save_tailored_artifact(job.id, tailored_json)
-                html_resume = render_resume_html(profile, tailored)
-                await generate_resume_pdf(
-                    html_resume,
-                    pdf_path,
-                    use_system_chrome=settings.use_system_chrome,
-                    browser_context=context if is_cloud_mode() else None,
-                )
+
+                if not source_mode:
+                    html_resume = render_resume_html(profile, tailored)
+                    await generate_resume_pdf(
+                        html_resume,
+                        pdf_path,
+                        use_system_chrome=settings.use_system_chrome,
+                        browser_context=context if is_cloud_mode() else None,
+                    )
+                    self.db.save_job_resume_pdf(job.id, pdf_path.read_bytes())
+                    source_mode = "html_generated"
+
                 save_tailored_docx(profile, tailored, docx_path)
 
                 job = self.db.get_job(job_id) or job
@@ -311,10 +409,16 @@ class AutomationManager:
                 job.tailoring_notes = tailored.tailoring_notes
                 job.tailored_resume_json_path = str(json_path)
                 job.tailored_resume_pdf_path = str(pdf_path)
+                job.resume_source_mode = source_mode
+                mode_label = (
+                    "Exact Master PDF"
+                    if source_mode == "master_pdf"
+                    else ("LaTeX Tailored PDF" if source_mode == "latex_tailored" else "Tailored Resume PDF")
+                )
                 job.logs.append(
                     JobLogEntry(
                         level="success",
-                        message=f"Generated tailored resume PDF ({tailored.match_score}% JD keyword match).",
+                        message=f"Prepared {mode_label} ({tailored.match_score}% JD keyword match).",
                     )
                 )
                 self._emit_job(job)

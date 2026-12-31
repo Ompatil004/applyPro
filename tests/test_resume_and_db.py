@@ -173,3 +173,101 @@ async def test_resume_parsing_tailoring_and_pdf_generation(tmp_path: Path) -> No
     docx_path = tmp_path / "tailored.docx"
     save_tailored_docx(profile, tailored, docx_path)
     assert docx_path.exists() and docx_path.stat().st_size > 1000
+
+
+SAMPLE_MASTER_LATEX = r"""\documentclass[10.5pt,a4paper]{article}
+\usepackage{enumitem}
+\newcommand{\resumeEntry}[4]{\textbf{#1} #2 #3 #4}
+\newcommand{\projectEntry}[3]{\textbf{#1} #2 #3}
+\begin{document}
+\begin{center}
+  {\LARGE\textbf{Aarav Patel}} \\ aarav.patel@example.com
+\end{center}
+\section{SUMMARY}
+Computer Science graduate with experience in React, JavaScript, and Python, seeking a software engineering role.
+\section{TECHNICAL SKILLS}
+\textbf{Languages:} Java, JavaScript, Python, SQL\\[2pt]
+\textbf{Frameworks:} React, FastAPI, Docker
+\section{PROJECTS}
+\projectEntry
+  {Chat App -- Messaging}
+  {}
+  {React, JavaScript, Socket.IO}
+\begin{itemize}
+  \item Built real-time chat UI with React components.
+  \item Managed WebSocket state for users.
+\end{itemize}
+\projectEntry
+  {TaskQueue Engine}
+  {}
+  {Python, FastAPI, Redis, Docker}
+\begin{itemize}
+  \item Built responsive UI dashboard cards.
+  \item Designed Python and FastAPI microservices containerized with Docker.
+\end{itemize}
+\section{EDUCATION}
+\resumeEntry{UT Austin}{2022 -- 2026}{B.S. in CS}{GPA: 3.8}
+\end{document}
+"""
+
+
+@pytest.mark.asyncio
+async def test_latex_tailoring_and_compile_mock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import backend.latex_engine as latex_mod
+    from backend.latex_engine import compile_latex_to_pdf, strip_latex_to_text, tailor_latex_resume
+
+    plain = strip_latex_to_text(SAMPLE_MASTER_LATEX)
+    assert "TaskQueue Engine" in plain
+    assert "\\documentclass" not in plain
+
+    profile = _sample_profile()
+    profile.base_resume_latex = SAMPLE_MASTER_LATEX
+    jd = "Hiring a Python Backend Engineer experienced with Python, FastAPI, Docker, and Kubernetes."
+
+    tailored_tex, tailored_data = await tailor_latex_resume(
+        base_tex=SAMPLE_MASTER_LATEX,
+        profile=profile,
+        job_title="Python Backend Engineer",
+        company="CloudScale",
+        job_description=jd,
+        llm=None,
+    )
+    assert tailored_data.match_score > 50
+    assert "seeking a Python Backend Engineer role" in tailored_tex
+    assert "\\textbf{Languages:} Python, Java, JavaScript, SQL\\\\[2pt]" in tailored_tex
+    assert "\\textbf{Frameworks:} FastAPI, Docker, React" in tailored_tex
+    # Most JD-relevant project rises first cleanly, and most relevant bullet inside project rises first
+    assert tailored_tex.index("TaskQueue Engine") < tailored_tex.index("Chat App")
+    assert tailored_tex.index("FastAPI microservices containerized with Docker") < tailored_tex.index("dashboard cards")
+    # Never injects unverified missing skill Kubernetes into LaTeX skills
+    assert "Kubernetes" not in tailored_tex
+
+    # Missing compiler fails safely without throwing
+    monkeypatch.setattr(latex_mod, "find_latex_compiler", lambda prefer_xelatex=False: None)
+    ok_none, err_none, _ = compile_latex_to_pdf(tailored_tex, tmp_path / "missing.pdf")
+    assert ok_none is False
+    assert "compiler" in err_none.lower()
+
+    # Valid mocked pdflatex invocation writes PDF cleanly with -no-shell-escape
+    recorded_cmds: list[list[str]] = []
+
+    class _Proc:
+        returncode = 0
+        stdout = "Output written on resume.pdf"
+        stderr = ""
+
+    def _fake_run(cmd, cwd, capture_output, text, encoding, errors, timeout):
+        recorded_cmds.append(cmd)
+        (Path(cwd) / "resume.pdf").write_bytes(b"%PDF-1.4\n" + b"0" * 200 + b"\n%%EOF")
+        return _Proc()
+
+    monkeypatch.setattr(latex_mod, "find_latex_compiler", lambda prefer_xelatex=False: "/usr/bin/pdflatex")
+    monkeypatch.setattr(latex_mod.subprocess, "run", _fake_run)
+    out_pdf = tmp_path / "compiled.pdf"
+    ok_pdf, err_pdf, comp_name = compile_latex_to_pdf(tailored_tex, out_pdf)
+    assert ok_pdf is True
+    assert err_pdf == ""
+    assert comp_name == "pdflatex"
+    assert out_pdf.exists() and out_pdf.read_bytes().startswith(b"%PDF-1.4")
+    assert len(recorded_cmds) == 2
+    assert "-no-shell-escape" in recorded_cmds[0]

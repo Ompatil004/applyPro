@@ -15,8 +15,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libatomic1 ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      libatomic1 \
+      ca-certificates \
+      texlive-latex-base \
+      texlive-latex-recommended \
+      texlive-latex-extra \
+      texlive-fonts-recommended && \
+    rm -rf /var/lib/apt/lists/* && \
+    printf '\\documentclass[10.5pt,a4paper]{article}\n\\usepackage[top=0.6in,bottom=0.6in,left=0.7in,right=0.7in]{geometry}\n\\usepackage[T1]{fontenc}\n\\usepackage{enumitem}\n\\usepackage{titlesec}\n\\usepackage[colorlinks=true]{hyperref}\n\\usepackage[expansion=false]{microtype}\n\\begin{document}\nSmoke test\\end{document}\n' > /tmp/smoke.tex && \
+    pdflatex -no-shell-escape -interaction=nonstopmode -halt-on-error -output-directory=/tmp /tmp/smoke.tex && \
+    rm -f /tmp/smoke.*
 
 COPY requirements.txt ./
 RUN pip install --upgrade pip && \

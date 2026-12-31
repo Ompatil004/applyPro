@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Database, Download, Plus, Save, Trash2, Upload } from "lucide-react";
+import { Code2, Database, Download, Eye, FileText, Plus, Save, Trash2, Upload } from "lucide-react";
 import { api } from "../api";
 import type { MasterProfile, StorageStatus } from "../types";
 
@@ -99,12 +99,21 @@ export function ProfileView({ profile, onSaved }: Props) {
   const [draft, setDraft] = useState<MasterProfile | null>(profile);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadingTex, setUploadingTex] = useState(false);
+  const [compilingTex, setCompilingTex] = useState(false);
+  const [compiledPdfUrl, setCompiledPdfUrl] = useState<string>("");
   const [statusMsg, setStatusMsg] = useState("");
   const [storage, setStorage] = useState<StorageStatus | null>(null);
 
   useEffect(() => {
     setDraft(profile);
   }, [profile]);
+
+  useEffect(() => {
+    return () => {
+      if (compiledPdfUrl) URL.revokeObjectURL(compiledPdfUrl);
+    };
+  }, [compiledPdfUrl]);
 
   useEffect(() => {
     void api.getStorageStatus().then(setStorage).catch(() => {});
@@ -137,12 +146,60 @@ export function ProfileView({ profile, onSaved }: Props) {
       const parsed = await api.uploadResume(file);
       setDraft(parsed);
       onSaved(parsed);
-      setStatusMsg(`Imported '${file.name}' into Master Profile. Review fields below and click Save if you make edits.`);
+      setStatusMsg(`Imported '${file.name}' into Master Profile & stored Master Resume for applications.`);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Resume import failed.");
     } finally {
       setUploading(false);
       e.target.value = "";
+    }
+  }
+
+  async function handleLatexUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingTex(true);
+    setStatusMsg("");
+    try {
+      const updated = await api.uploadLatex(file);
+      setDraft(updated);
+      onSaved(updated);
+      setStatusMsg(`Saved Master LaTeX template from '${file.name}'.`);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "LaTeX upload failed.");
+    } finally {
+      setUploadingTex(false);
+      e.target.value = "";
+    }
+  }
+
+  async function handleTestCompileLatex() {
+    if (!draft?.base_resume_latex?.trim()) {
+      setStatusMsg("Paste or upload your LaTeX source code first.");
+      return;
+    }
+    setCompilingTex(true);
+    setStatusMsg("");
+    try {
+      const res = await api.testCompileLatex(draft.base_resume_latex);
+      if (res.ok && res.pdf_base64) {
+        const bin = atob(res.pdf_base64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const blob = new Blob([bytes], { type: "application/pdf" });
+        const url = URL.createObjectURL(blob);
+        setCompiledPdfUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return url;
+        });
+        setStatusMsg(`Compiled Master LaTeX cleanly with ${res.compiler || "LaTeX"}!`);
+      } else {
+        setStatusMsg(res.error || "LaTeX compilation failed.");
+      }
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "LaTeX test compile failed.");
+    } finally {
+      setCompilingTex(false);
     }
   }
 
@@ -233,26 +290,101 @@ export function ProfileView({ profile, onSaved }: Props) {
       )}
 
       {/* Resume Import Card */}
-      <div className="card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 14 }}>
-        <div>
-          <strong style={{ fontSize: "0.96rem" }}>Import Existing Resume (PDF, DOCX, or TXT)</strong>
-          <div style={{ fontSize: "0.84rem", color: "var(--text-muted)", marginTop: 3 }}>
-            {draft.base_resume_filename
-              ? `Current base file: ${draft.base_resume_filename}`
-              : "Upload your current resume to auto-populate contact info, skills, experience, projects, and education."}
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 14 }}>
+          <div>
+            <strong style={{ fontSize: "0.96rem" }}>Master Resume PDF (Used Directly When Tailoring Is Off)</strong>
+            <div style={{ fontSize: "0.84rem", color: "var(--text-muted)", marginTop: 3 }}>
+              {draft.has_master_pdf
+                ? `Stored exact PDF: ${draft.base_resume_filename || "master_resume.pdf"} — ready to upload as-is.`
+                : draft.base_resume_filename
+                ? `Current base file: ${draft.base_resume_filename}`
+                : "Upload your Master Resume PDF (or DOCX/TEX) to save it permanently for applications."}
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {draft.has_master_pdf && (
+              <a
+                className="btn btn-secondary btn-sm"
+                href="/api/profile/master-pdf"
+                target="_blank"
+                rel="noreferrer"
+              >
+                <Eye size={14} /> View Master PDF
+              </a>
+            )}
+            <label className="btn btn-secondary" style={{ cursor: "pointer" }}>
+              <Upload size={16} />
+              {uploading ? "Uploading..." : "Upload Master PDF / Resume"}
+              <input
+                type="file"
+                accept=".pdf,.docx,.txt,.md,.tex"
+                style={{ display: "none" }}
+                onChange={(e) => void handleResumeUpload(e)}
+                disabled={uploading}
+              />
+            </label>
           </div>
         </div>
-        <label className="btn btn-secondary" style={{ cursor: "pointer" }}>
-          <Upload size={16} />
-          {uploading ? "Parsing Resume..." : "Upload Resume"}
-          <input
-            type="file"
-            accept=".pdf,.docx,.txt,.md"
-            style={{ display: "none" }}
-            onChange={(e) => void handleResumeUpload(e)}
-            disabled={uploading}
+
+        <div style={{ borderTop: "1px solid var(--border)", paddingTop: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+            <div>
+              <strong style={{ fontSize: "0.94rem", display: "flex", alignItems: "center", gap: 6 }}>
+                <Code2 size={16} color="#4f46e5" /> Master LaTeX Source (.tex — Tailored When Auto-Tailor Is Selected)
+              </strong>
+              <div style={{ fontSize: "0.82rem", color: "var(--text-muted)", marginTop: 2 }}>
+                When <em>Auto-update &amp; tailor resume</em> is selected, AutoApply updates this LaTeX code for the job and compiles a fresh PDF.
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <label className="btn btn-secondary btn-sm" style={{ cursor: "pointer" }}>
+                <Upload size={14} /> {uploadingTex ? "Uploading..." : "Upload .tex"}
+                <input
+                  type="file"
+                  accept=".tex,.txt"
+                  style={{ display: "none" }}
+                  onChange={(e) => void handleLatexUpload(e)}
+                  disabled={uploadingTex}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void handleTestCompileLatex()}
+                disabled={compilingTex || !draft.base_resume_latex?.trim()}
+              >
+                <FileText size={14} /> {compilingTex ? "Compiling..." : "Compile Test PDF"}
+              </button>
+            </div>
+          </div>
+
+          <textarea
+            className="textarea"
+            rows={9}
+            style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: "0.8rem", lineHeight: 1.45 }}
+            placeholder="Paste your Master Resume LaTeX code (\\documentclass{...} ... \\end{document}) here and click Save Profile..."
+            value={draft.base_resume_latex || ""}
+            onChange={(e) => setDraft({ ...draft, base_resume_latex: e.target.value })}
           />
-        </label>
+
+          {compiledPdfUrl && (
+            <div style={{ border: "1px solid var(--border)", borderRadius: 10, overflow: "hidden" }}>
+              <div style={{ padding: "8px 12px", background: "var(--surface-muted)", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "0.82rem" }}>
+                <strong>Compiled Master LaTeX PDF Preview</strong>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <a className="btn btn-secondary btn-sm" href={compiledPdfUrl} download="master_latex_compiled.pdf">
+                    <Download size={13} /> Download PDF
+                  </a>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setCompiledPdfUrl("")}>
+                    Hide
+                  </button>
+                </div>
+              </div>
+              <iframe title="Compiled Master LaTeX PDF" src={compiledPdfUrl} style={{ width: "100%", height: 420, border: "none" }} />
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Personal Information */}
