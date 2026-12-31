@@ -302,6 +302,7 @@ async def _fill_control(
     field_meta: dict[str, Any],
     value: str,
     log_fn: Callable[[str, str], None],
+    country_hint: str = "",
 ) -> bool:
     fid = field_meta["field_id"]
     ftype = field_meta["field_type"]
@@ -463,28 +464,64 @@ async def _fill_control(
             return False
 
         if ftype == "selectinput":
-            async def _has_selected_pill(check_queries: Optional[list[str]] = None) -> bool:
-                return bool(
-                    await loc.evaluate(
-                        """(el, queries) => {
-                            const box = el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]') || el.parentElement;
-                            if (!box) return false;
-                            const pills = Array.from(box.querySelectorAll('[data-uxi-widget-type="selectinputlistitem"], [data-automation-id="selectedItem"], li[data-automation-id="menuItem"]'));
-                            const pillTexts = pills.map(p => (p.innerText || '').trim().toLowerCase()).filter(Boolean);
-                            if (!pillTexts.length) return false;
-                            if (!queries || !queries.length) return true;
-                            return queries.some(q => {
-                                const qLow = q.trim().toLowerCase();
-                                const qDigits = q.replace(/\\D/g, '');
-                                return pillTexts.some(txt => txt === qLow || txt.includes(qLow) || (qDigits && txt.includes(qDigits)));
-                            });
-                        }""",
-                        check_queries or [],
-                    )
+            async def _get_pill_texts() -> list[str]:
+                return await loc.evaluate(
+                    """(el) => {
+                        const box = el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]') || el.parentElement;
+                        if (!box) return [];
+                        const pills = Array.from(box.querySelectorAll('[data-uxi-widget-type="selectinputlistitem"], [data-automation-id="selectedItem"], li[data-automation-id="menuItem"]'));
+                        return pills.map(p => (p.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+                    }"""
                 )
 
-            if await _has_selected_pill([value]):
+            def _pills_match(pills: list[str], queries: list[str]) -> bool:
+                if not pills:
+                    return False
+                if not queries:
+                    return True
+                for q in queries:
+                    q_low = q.strip().lower()
+                    q_digits = re.sub(r"\D", "", q)
+                    if not q_low:
+                        continue
+                    for txt in pills:
+                        t_low = txt.lower()
+                        if t_low == q_low or q_low in t_low or (q_digits and len(q_digits) >= 2 and q_digits in txt):
+                            return True
+                return False
+
+            label_low = label.lower()
+            if any(tok in label_low for tok in ("hear about", "referral source", "source")):
+                match_queries = [value, "career site", "careers site", "career website", "company website", "website", "job board", "linkedin", "online", "internet"]
+                search_terms = [value, "Career", "Website", "LinkedIn", "Job Board"]
+            elif any(tok in label_low for tok in ("country phone", "phone country", "dial code")):
+                hint = (country_hint or ("India" if "+91" in value else "")).strip()
+                match_queries = [x for x in [value, hint] if x]
+                search_terms = [x for x in [hint, value] if x]
+            else:
+                match_queries = [value]
+                search_terms = [value]
+
+            existing_pills = await _get_pill_texts()
+            if _pills_match(existing_pills, match_queries):
                 return True
+
+            # Remove any mismatched stale pill (e.g., Albania (+355)) before opening search
+            for _ in range(3):
+                if not await _get_pill_texts():
+                    break
+                removed = await loc.evaluate(
+                    """(el) => {
+                        const box = el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]') || el.parentElement;
+                        if (!box) return false;
+                        const btn = box.querySelector('[data-automation-id="DELETE_charm"], [data-automation-id="selectedItem"] button, li[data-automation-id="menuItem"] button');
+                        if (btn) { btn.click(); return true; }
+                        return false;
+                    }"""
+                )
+                if not removed:
+                    break
+                await page.wait_for_timeout(300)
 
             try:
                 await loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
@@ -492,61 +529,56 @@ async def _fill_control(
             except Exception:
                 pass
 
-            label_low = label.lower()
-            if any(tok in label_low for tok in ("hear about", "referral source", "source")):
-                match_queries = [value, "career website", "careers site", "career site", "company website", "website", "job board", "linkedin", "online", "internet"]
-                search_terms = [value, "Career", "Website", "LinkedIn", "Job Board"]
-            else:
-                match_queries = [value]
-                search_terms = [value]
+            async def _pick_active_popup_option(allow_first_leaf: bool = False) -> bool:
+                picked = await page.evaluate(
+                    """(args) => {
+                        document.querySelectorAll('[data-aa-pick-opt]').forEach(n => n.removeAttribute('data-aa-pick-opt'));
+                        const { queries, allowFirst } = args;
+                        const isVis = (el) => {
+                            const s = window.getComputedStyle(el);
+                            return s.display !== 'none' && s.visibility !== 'hidden' && el.offsetWidth > 0 && el.offsetHeight > 0;
+                        };
+                        const boxes = Array.from(document.querySelectorAll('[role="listbox"]')).filter(b => isVis(b) && !b.closest('[data-uxi-multiselect-id]'));
+                        const activeBox = boxes[boxes.length - 1];
+                        if (!activeBox) return false;
 
-            async def _click_best_popup_option(allow_first_leaf: bool = False) -> bool:
-                opts = page.locator('[role="listbox"] [role="option"], [data-automation-id="promptOption"]')
-                cnt = await opts.count()
-                visible_texts: list[tuple[int, str]] = []
-                for i in range(cnt):
-                    cand = opts.nth(i)
-                    try:
-                        if not await cand.is_visible(timeout=80):
-                            continue
-                        txt = (await cand.inner_text()).strip()
-                    except Exception:
-                        continue
-                    t_low = txt.lower()
-                    if not txt or "searching" in t_low or "no items" in t_low or "no matches" in t_low:
-                        continue
-                    visible_texts.append((i, txt))
+                        const rawOpts = Array.from(activeBox.querySelectorAll('[role="option"], [data-automation-id="promptOption"]'))
+                            .filter(el => isVis(el) && !el.closest('[data-automation-id="selectedItem"]') && !el.closest('[data-uxi-multiselect-id]'));
 
-                if not visible_texts:
+                        const items = [];
+                        const seen = new Set();
+                        for (const el of rawOpts) {
+                            const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                            const tLow = txt.toLowerCase();
+                            if (!txt || seen.has(tLow) || tLow.includes('searching') || tLow.includes('no items') || tLow.includes('no matches')) continue;
+                            seen.add(tLow);
+                            items.push({ el, txt, tLow });
+                        }
+                        if (!items.length) return false;
+
+                        let chosen = null;
+                        for (const q of queries) {
+                            const qLow = (q || '').trim().toLowerCase();
+                            const qDigits = (q || '').replace(/\\D/g, '');
+                            if (!qLow) continue;
+                            chosen = items.find(it => it.tLow === qLow) || null;
+                            if (!chosen) {
+                                chosen = items.find(it => it.tLow.includes(qLow) || (qDigits.length >= 2 && it.txt.includes(qDigits))) || null;
+                            }
+                            if (chosen) break;
+                        }
+                        if (!chosen && allowFirst) {
+                            chosen = items[0];
+                        }
+                        if (!chosen) return false;
+                        chosen.el.setAttribute('data-aa-pick-opt', '1');
+                        return true;
+                    }""",
+                    {"queries": match_queries, "allowFirst": allow_first_leaf},
+                )
+                if not picked:
                     return False
-
-                chosen_idx: Optional[int] = None
-                for q in match_queries:
-                    q_low = q.strip().lower()
-                    q_digits = re.sub(r"\D", "", q)
-                    if not q_low:
-                        continue
-                    for idx, txt in visible_texts:
-                        if txt.lower() == q_low:
-                            chosen_idx = idx
-                            break
-                    if chosen_idx is not None:
-                        break
-                    for idx, txt in visible_texts:
-                        t_low = txt.lower()
-                        if q_low in t_low or (q_digits and len(q_digits) >= 2 and q_digits in txt):
-                            chosen_idx = idx
-                            break
-                    if chosen_idx is not None:
-                        break
-
-                if chosen_idx is None and allow_first_leaf:
-                    chosen_idx = visible_texts[0][0]
-
-                if chosen_idx is None:
-                    return False
-
-                opt_loc = opts.nth(chosen_idx)
+                opt_loc = page.locator('[data-aa-pick-opt="1"]').first
                 await opt_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
                 await opt_loc.click(force=True)
                 await page.wait_for_timeout(450)
@@ -555,13 +587,13 @@ async def _fill_control(
             await page.keyboard.press("Escape")
             await page.wait_for_timeout(120)
             await loc.click(force=True, timeout=3000)
-            await page.wait_for_timeout(550)
+            await page.wait_for_timeout(600)
 
-            if await _click_best_popup_option(allow_first_leaf=False):
-                if await _has_selected_pill():
+            if await _pick_active_popup_option(allow_first_leaf=False):
+                if await _get_pill_texts():
                     return True
-                await page.wait_for_timeout(400)
-                if await _click_best_popup_option(allow_first_leaf=True) and await _has_selected_pill():
+                await page.wait_for_timeout(500)
+                if await _pick_active_popup_option(allow_first_leaf=True) and await _get_pill_texts():
                     return True
 
             for term in search_terms:
@@ -573,13 +605,14 @@ async def _fill_control(
                 except Exception:
                     continue
 
-                for _ in range(6):
+                for _ in range(7):
                     await page.wait_for_timeout(350)
-                    if await _click_best_popup_option(allow_first_leaf=False):
-                        if await _has_selected_pill():
+                    if await _pick_active_popup_option(allow_first_leaf=False):
+                        pills_now = await _get_pill_texts()
+                        if _pills_match(pills_now, match_queries) or pills_now:
                             return True
-                        await page.wait_for_timeout(400)
-                        if await _click_best_popup_option(allow_first_leaf=True) and await _has_selected_pill():
+                        await page.wait_for_timeout(500)
+                        if await _pick_active_popup_option(allow_first_leaf=True) and await _get_pill_texts():
                             return True
                         break
 
@@ -962,18 +995,27 @@ async def run_workday_flow(
         await _fill_workday_experience_and_education(page, profile, log_fn)
 
         fields = await _scan_form_fields(page)
-        # Clean up any stale phone value previously mis-filled into Phone Extension
-        if profile.personal.phone:
-            for f in fields:
-                if "extension" in f["label"].lower() and str(f.get("current_value") or "").strip() == profile.personal.phone.strip():
-                    try:
-                        ext_loc = page.locator(f'[data-autoapply-id="{f["field_id"]}"]').first
-                        await ext_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
-                        await ext_loc.click(force=True, timeout=2000)
-                        await ext_loc.fill("")
-                        f["current_value"] = ""
-                    except Exception:
-                        pass
+        # Clean up stale phone value in Phone Extension or wrong mismatched Country Phone Code pill (e.g. Albania vs +91/India)
+        expected_code_digits = re.sub(r"\D", "", profile.personal.phone_country_code or "")
+        expected_country_low = (profile.personal.country or "").strip().lower()
+        for f in fields:
+            f_low = f["label"].lower()
+            cur_val = str(f.get("current_value") or "").strip()
+            if profile.personal.phone and "extension" in f_low and cur_val == profile.personal.phone.strip():
+                try:
+                    ext_loc = page.locator(f'[data-autoapply-id="{f["field_id"]}"]').first
+                    await ext_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                    await ext_loc.click(force=True, timeout=2000)
+                    await ext_loc.fill("")
+                    f["current_value"] = ""
+                except Exception:
+                    pass
+            elif any(tok in f_low for tok in ("country phone", "phone country", "dial code")) and cur_val:
+                cur_low = cur_val.lower()
+                matches_country = expected_country_low and expected_country_low in cur_low
+                matches_code = expected_code_digits and expected_code_digits in cur_val
+                if (expected_country_low or expected_code_digits) and not (matches_country or matches_code):
+                    f["current_value"] = ""
         fields_to_resolve = [f for f in fields if not str(f.get("current_value") or "").strip()]
 
         if fields_to_resolve:
@@ -984,7 +1026,13 @@ async def run_workday_flow(
             for f in fields_to_resolve:
                 fid = f["field_id"]
                 if fid in resolved_map and resolved_map[fid].confidence >= confidence_threshold:
-                    ok = await _fill_control(page, f, resolved_map[fid].value, log_fn)
+                    ok = await _fill_control(
+                        page,
+                        f,
+                        resolved_map[fid].value,
+                        log_fn,
+                        country_hint=profile.personal.country,
+                    )
                     if ok:
                         filled_summary[f["label"]] = resolved_map[fid].value
                     elif f.get("required", True):

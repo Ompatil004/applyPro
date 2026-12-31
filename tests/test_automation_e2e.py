@@ -711,6 +711,55 @@ async def test_remote_browser_interaction_on_paused_page(
         assert await wd_phone_page.locator("#ext").input_value() == ""
         assert "Country Phone Code" not in [pq.label for pq in out_ph.pending_questions]
 
+        # Wrong stale pill (Albania) + unrelated field's selectedItem pill (India) must NOT fool selectinput
+        wd_bad_pill_page = await browser.new_page()
+        await wd_bad_pill_page.set_content(
+            """<!DOCTYPE html><html><body>
+              <form onsubmit="event.preventDefault(); document.body.innerHTML='<p>Thank you for applying!</p>';">
+                <div data-uxi-multiselect-id="country-box">
+                  <div data-automation-id="selectedItem" role="option"><p data-automation-id="promptOption">India (+91)</p></div>
+                </div>
+                <label for="phoneNumber--countryPhoneCode">Country Phone Code *</label>
+                <div id="code-box" data-uxi-multiselect-id="code-box" data-automation-id="multiselectInputContainer">
+                  <div id="code-pills"><div data-automation-id="selectedItem"><li data-automation-id="menuItem" data-uxi-widget-type="selectinputlistitem">Albania (+355)</li><button id="del-alb" type="button" data-automation-id="DELETE_charm" onclick="document.getElementById('code-pills').innerHTML=''">x</button></div></div>
+                  <input id="phoneNumber--countryPhoneCode" data-uxi-widget-type="selectinput" value="" />
+                </div>
+                <div id="code-popup"></div>
+                <button data-automation-id="bottom-navigation-next-button" type="submit">Submit</button>
+              </form>
+              <script>
+                const inp = document.getElementById('phoneNumber--countryPhoneCode');
+                inp.addEventListener('keydown', (e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    setTimeout(() => {
+                      document.getElementById('code-popup').innerHTML = '<div role="listbox"><div id="opt-in" role="option" data-automation-id="promptOption">India (+91)</div></div>';
+                      document.getElementById('opt-in').addEventListener('click', () => {
+                        document.getElementById('code-pills').innerHTML = '<li data-automation-id="menuItem" data-uxi-widget-type="selectinputlistitem">India (+91)</li>';
+                        document.getElementById('code-popup').innerHTML = '';
+                      });
+                    }, 120);
+                  }
+                });
+              </script>
+            </body></html>"""
+        )
+        p_in = _build_profile()
+        p_in.personal.country = "India"
+        p_in.personal.phone_country_code = "+91"
+        out_bp = await run_workday_flow(
+            page=wd_bad_pill_page,
+            job_id="wd_bp",
+            profile=p_in,
+            resolver=FieldResolver(profile=p_in, db=db),
+            resume_pdf_path=None,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _l, _m: None,
+        )
+        assert out_bp.status == JobStatus.SUBMITTED
+        assert "Thank you for applying" in await wd_bad_pill_page.content()
+
         # Workday categorized/async selectinput for 'How Did You Hear About Us?' (submenu + fallback term)
         wd_hear_page = await browser.new_page()
         await wd_hear_page.set_content(
