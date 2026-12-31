@@ -978,7 +978,6 @@ Engineer building web applications, seeking a software engineering role.
     job_tex = JobRecord(url=f"{mock_server_url}/greenhouse", auto_submit=True, tailor_resume=True)
     db.save_job(job_tex)
     await mgr._execute_job(job_tex.id, {}, None)
-    await mgr.shutdown()
 
     loaded_tex = db.get_job(job_tex.id)
     assert loaded_tex is not None
@@ -987,6 +986,17 @@ Engineer building web applications, seeking a software engineering role.
     saved_tex = db.get_job_resume_tex(job_tex.id) or ""
     assert "\\textbf{Languages:}" in saved_tex
     assert loaded_tex.status == JobStatus.SUBMITTED
+
+    # 2b. Simulate user closing the external Playwright Chrome window between runs; manager must recover seamlessly
+    assert mgr._context is not None
+    await mgr._context.close()
+    job_recover = JobRecord(url=f"{mock_server_url}/greenhouse", auto_submit=True, tailor_resume=False)
+    db.save_job(job_recover)
+    await mgr._execute_job(job_recover.id, {}, None)
+    await mgr.shutdown()
+    loaded_rec = db.get_job(job_recover.id)
+    assert loaded_rec is not None
+    assert loaded_rec.status == JobStatus.SUBMITTED
 
     # 3. External career portal redirecting to Workday Sign-In & Security Check detection
     from playwright.async_api import async_playwright as _ap

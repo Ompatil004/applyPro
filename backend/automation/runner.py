@@ -11,7 +11,7 @@ from playwright.async_api import BrowserContext, Page, Playwright, async_playwri
 from backend.automation.base import FieldResolver, dismiss_cookie_banners, extract_job_details, find_first_visible, save_screenshot, try_click_apply_button
 from backend.automation.detector import detect_captcha_or_block, detect_login_wall, detect_platform
 from backend.automation.generic_ats import run_generic_ats_flow
-from backend.automation.workday import AutomationOutcome, run_workday_flow
+from backend.automation.workday import AutomationOutcome, _wait_for_workday_ready, run_workday_flow
 from backend.config import BROWSER_PROFILE_DIR, RESUMES_DIR, TAILORED_DIR, is_cloud_mode
 from backend.database import Database
 from backend.latex_engine import compile_latex_to_pdf, tailor_latex_deterministic, tailor_latex_resume
@@ -107,7 +107,12 @@ class AutomationManager:
     async def _ensure_context(self, headless: bool, use_system_chrome: bool, slow_mo_ms: int) -> BrowserContext:
         effective_headless = True if is_cloud_mode() else headless
         if self._context is not None and self._context_headless == effective_headless:
-            return self._context
+            try:
+                _ = self._context.pages
+                if self._context.browser is None or self._context.browser.is_connected():
+                    return self._context
+            except Exception:
+                pass
         await self._close_browser_context()
 
         self._playwright = await async_playwright().start()
@@ -214,7 +219,16 @@ class AutomationManager:
             )
 
             if not is_resumed_page:
-                page = await context.new_page()
+                try:
+                    page = await context.new_page()
+                except Exception:
+                    await self._close_browser_context()
+                    context = await self._ensure_context(
+                        headless=settings.headless,
+                        use_system_chrome=settings.use_system_chrome,
+                        slow_mo_ms=settings.slow_mo_ms,
+                    )
+                    page = await context.new_page()
                 job.status = JobStatus.SCRAPING
                 job.pause_reason = ""
                 job.pending_questions = []
@@ -225,6 +239,8 @@ class AutomationManager:
                 try:
                     await page.goto(job.url, wait_until="domcontentloaded", timeout=35000)
                     await page.wait_for_timeout(1500)
+                    if detect_platform(page.url, "") == "Workday":
+                        await _wait_for_workday_ready(page, timeout_ms=7000)
                 except Exception as exc:
                     shot = await save_screenshot(page, job_id, "nav_error")
                     await page.close()
