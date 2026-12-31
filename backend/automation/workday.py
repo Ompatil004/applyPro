@@ -491,9 +491,27 @@ async def _fill_control(
                 return False
 
             label_low = label.lower()
-            if any(tok in label_low for tok in ("hear about", "referral source", "source")):
-                match_queries = [value, "career site", "careers site", "career website", "company website", "website", "job board", "linkedin", "online", "internet"]
-                search_terms = [value, "Career", "Website", "LinkedIn", "Job Board"]
+            is_hear_about = any(tok in label_low for tok in ("hear about", "referral source", "source"))
+            if is_hear_about:
+                match_queries = [
+                    value,
+                    "career site",
+                    "careers site",
+                    "career website",
+                    "careers website",
+                    "company website",
+                    "corporate website",
+                    "career",
+                    "careers",
+                    "website",
+                    "blackrock",
+                    "job board",
+                    "linkedin",
+                    "social media",
+                    "online",
+                    "internet",
+                ]
+                search_terms = [value, "Career", "Website", "LinkedIn", "Job Board", "BlackRock"]
             elif any(tok in label_low for tok in ("country phone", "phone country", "dial code")):
                 hint = (country_hint or ("India" if "+91" in value else "")).strip()
                 match_queries = [x for x in [value, hint] if x]
@@ -501,6 +519,15 @@ async def _fill_control(
             else:
                 match_queries = [value]
                 search_terms = [value]
+
+            async def _wait_for_pills(attempts: int = 6, delay_ms: int = 250) -> list[str]:
+                for idx in range(attempts):
+                    if idx > 0:
+                        await page.wait_for_timeout(delay_ms)
+                    pills_now = await _get_pill_texts()
+                    if pills_now:
+                        return pills_now
+                return []
 
             existing_pills = await _get_pill_texts()
             if _pills_match(existing_pills, match_queries):
@@ -529,32 +556,61 @@ async def _fill_control(
             except Exception:
                 pass
 
+            last_preview: list[str] = []
+
             async def _pick_active_popup_option(allow_first_leaf: bool = False) -> bool:
-                picked = await page.evaluate(
+                nonlocal last_preview
+                res = await page.evaluate(
                     """(args) => {
                         document.querySelectorAll('[data-aa-pick-opt]').forEach(n => n.removeAttribute('data-aa-pick-opt'));
                         const { queries, allowFirst } = args;
                         const isVis = (el) => {
+                            if (!el) return false;
                             const s = window.getComputedStyle(el);
                             return s.display !== 'none' && s.visibility !== 'hidden' && el.offsetWidth > 0 && el.offsetHeight > 0;
                         };
-                        const boxes = Array.from(document.querySelectorAll('[role="listbox"]')).filter(b => isVis(b) && !b.closest('[data-uxi-multiselect-id]'));
-                        const activeBox = boxes[boxes.length - 1];
-                        if (!activeBox) return false;
+                        const candidateBoxes = [
+                            ...Array.from(document.querySelectorAll('[role="listbox"]')),
+                            ...Array.from(document.querySelectorAll('[data-automation-id="promptMenu"], [data-automation-id="responsiveMonikerPopup"], [role="menu"]')),
+                        ].filter(b => isVis(b) && !b.closest('[data-uxi-multiselect-id]'));
+                        const activeBox = candidateBoxes.find(b => b.getAttribute('role') === 'listbox')
+                            ? candidateBoxes.filter(b => b.getAttribute('role') === 'listbox').slice(-1)[0]
+                            : candidateBoxes.slice(-1)[0];
+                        if (!activeBox) return { picked: false, preview: [], hasBox: false };
 
-                        const rawOpts = Array.from(activeBox.querySelectorAll('[role="option"], [data-automation-id="promptOption"]'))
-                            .filter(el => isVis(el) && !el.closest('[data-automation-id="selectedItem"]') && !el.closest('[data-uxi-multiselect-id]'));
+                        const rawOpts = Array.from(
+                            activeBox.querySelectorAll('[role="option"], [role="menuitem"], [data-automation-id="promptOption"], [data-automation-id="promptLeafNode"], [data-automation-id="menuItem"]')
+                        ).filter(el =>
+                            isVis(el)
+                            && !el.closest('[data-automation-id="selectedItem"]')
+                            && !el.closest('[data-uxi-multiselect-id]')
+                            && !el.closest('[data-automation-id="backButton"]')
+                        );
 
                         const items = [];
                         const seen = new Set();
                         for (const el of rawOpts) {
-                            const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                            const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
                             const tLow = txt.toLowerCase();
-                            if (!txt || seen.has(tLow) || tLow.includes('searching') || tLow.includes('no items') || tLow.includes('no matches')) continue;
+                            const ariaLow = (el.getAttribute('aria-label') || '').toLowerCase();
+                            if (
+                                !txt
+                                || seen.has(tLow)
+                                || tLow === 'back'
+                                || ariaLow.includes('back')
+                                || tLow.includes('selected items')
+                                || tLow.includes('searching')
+                                || tLow.includes('loading')
+                                || tLow.includes('no items')
+                                || tLow.includes('no matches')
+                            ) {
+                                continue;
+                            }
                             seen.add(tLow);
                             items.push({ el, txt, tLow });
                         }
-                        if (!items.length) return false;
+                        const preview = items.slice(0, 8).map(it => it.txt);
+                        if (!items.length) return { picked: false, preview, hasBox: true };
 
                         let chosen = null;
                         for (const q of queries) {
@@ -570,34 +626,53 @@ async def _fill_control(
                         if (!chosen && allowFirst) {
                             chosen = items[0];
                         }
-                        if (!chosen) return false;
-                        chosen.el.setAttribute('data-aa-pick-opt', '1');
-                        return true;
+                        if (!chosen) return { picked: false, preview, hasBox: true };
+                        const clickTarget = chosen.el.querySelector('[data-automation-id="promptOption"], [data-automation-id="promptLeafNode"]') || chosen.el;
+                        clickTarget.setAttribute('data-aa-pick-opt', '1');
+                        return { picked: true, preview, hasBox: true };
                     }""",
                     {"queries": match_queries, "allowFirst": allow_first_leaf},
                 )
-                if not picked:
+                if res.get("preview"):
+                    last_preview = res["preview"]
+                if not res.get("picked"):
                     return False
                 opt_loc = page.locator('[data-aa-pick-opt="1"]').first
                 await opt_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
                 await opt_loc.click(force=True)
-                await page.wait_for_timeout(450)
+                await page.wait_for_timeout(350)
                 return True
 
             await page.keyboard.press("Escape")
             await page.wait_for_timeout(120)
             await loc.click(force=True, timeout=3000)
-            await page.wait_for_timeout(600)
 
-            if await _pick_active_popup_option(allow_first_leaf=False):
-                if await _get_pill_texts():
-                    return True
-                await page.wait_for_timeout(500)
-                if await _pick_active_popup_option(allow_first_leaf=True) and await _get_pill_texts():
-                    return True
+            # Wait up to ~1.5s for initial popup options to hydrate, then attempt selection / submenu drill-down
+            for _ in range(5):
+                await page.wait_for_timeout(300)
+                if await _pick_active_popup_option(allow_first_leaf=False):
+                    pills_now = await _wait_for_pills(attempts=5, delay_ms=250)
+                    if _pills_match(pills_now, match_queries) or pills_now:
+                        return True
+                    # Category submenu likely opened asynchronously; wait briefly and pick nested match or first leaf
+                    for _ in range(5):
+                        await page.wait_for_timeout(300)
+                        pills_now = await _get_pill_texts()
+                        if pills_now:
+                            return True
+                        if await _pick_active_popup_option(allow_first_leaf=True):
+                            pills_after = await _wait_for_pills(attempts=5, delay_ms=250)
+                            if pills_after:
+                                return True
+                    break
 
             for term in search_terms:
+                pills_before_term = await _get_pill_texts()
+                if _pills_match(pills_before_term, match_queries):
+                    return True
                 try:
+                    await page.keyboard.press("Escape")
+                    await page.wait_for_timeout(100)
                     await loc.click(force=True, timeout=2000)
                     await loc.fill("")
                     await loc.type(term.strip(), delay=25)
@@ -605,17 +680,26 @@ async def _fill_control(
                 except Exception:
                     continue
 
-                for _ in range(7):
+                for poll_idx in range(7):
                     await page.wait_for_timeout(350)
-                    if await _pick_active_popup_option(allow_first_leaf=False):
-                        pills_now = await _get_pill_texts()
+                    allow_search_fallback = is_hear_about and poll_idx >= 2
+                    if await _pick_active_popup_option(allow_first_leaf=allow_search_fallback):
+                        pills_now = await _wait_for_pills(attempts=6, delay_ms=250)
                         if _pills_match(pills_now, match_queries) or pills_now:
                             return True
-                        await page.wait_for_timeout(500)
-                        if await _pick_active_popup_option(allow_first_leaf=True) and await _get_pill_texts():
-                            return True
+                        for _ in range(4):
+                            await page.wait_for_timeout(300)
+                            if await _get_pill_texts():
+                                return True
+                            if await _pick_active_popup_option(allow_first_leaf=True):
+                                if await _wait_for_pills(attempts=5, delay_ms=250):
+                                    return True
                         break
 
+            if _pills_match(await _get_pill_texts(), match_queries):
+                return True
+            if last_preview:
+                log_fn("warning", f"Could not auto-select '{label}' ('{value}'); visible options seen: {', '.join(last_preview[:6])}")
             await page.keyboard.press("Escape")
             return False
 
@@ -1050,7 +1134,7 @@ async def run_workday_flow(
 
             all_pending = pending + fill_failures
             if all_pending:
-                shot = await save_screenshot(page, job_id, f"wd_step{step}_questions", db=resolver.db)
+                shot = await save_screenshot(page, job_id, f"wd_step{step}_questions", full_page=True, db=resolver.db)
                 reason = f"{len(all_pending)} required field(s) need your input on '{step_hdr.strip()}'."
                 log_fn("warning", reason)
                 return AutomationOutcome(
@@ -1157,7 +1241,7 @@ async def run_workday_flow(
             }"""
         )
         if err_text:
-            shot = await save_screenshot(page, job_id, f"wd_step{step}_validation", db=resolver.db)
+            shot = await save_screenshot(page, job_id, f"wd_step{step}_validation", full_page=True, db=resolver.db)
             reason = f"Validation message on '{step_hdr.strip()}': {err_text}"
             log_fn("warning", reason)
             return AutomationOutcome(

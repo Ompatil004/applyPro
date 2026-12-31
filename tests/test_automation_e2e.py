@@ -1168,4 +1168,97 @@ Engineer building web applications, seeking a software engineering role.
         )
         assert out_wd.status == JobStatus.WAITING_USER
         assert "sign-in" in out_wd.pause_reason.lower()
+
+        # 4. Workday selectinput cascading submenu + delayed pill rendering + stale pill cleanup
+        profile.personal.country = "India"
+        profile.personal.phone_country_code = "+91"
+        pg3 = await b.new_page()
+        await pg3.set_content(
+            """<!DOCTYPE html><html><body>
+              <div id="wd-form">
+                <h2 data-automation-id="pageHeaderTitle">My Information</h2>
+                <div data-automation-id="formField-source">
+                  <label for="srcInp">How Did You Hear About Us? *</label>
+                  <div data-uxi-multiselect-id="ms_src" data-automation-id="multiselectInputContainer">
+                    <ul id="src-pills"></ul>
+                    <input id="srcInp" type="text" data-uxi-widget-type="selectinput" />
+                  </div>
+                </div>
+                <div data-automation-id="formField-countryCode">
+                  <label for="ccInp">Country Phone Code *</label>
+                  <div data-uxi-multiselect-id="ms_cc" data-automation-id="multiselectInputContainer">
+                    <ul id="cc-pills">
+                      <li data-automation-id="selectedItem" data-uxi-widget-type="selectinputlistitem">
+                        <span>Albania (+355)</span>
+                        <button type="button" data-automation-id="DELETE_charm" onclick="this.parentElement.remove()">x</button>
+                      </li>
+                    </ul>
+                    <input id="ccInp" type="text" data-uxi-widget-type="selectinput" />
+                  </div>
+                </div>
+                <button type="button" data-automation-id="bottom-navigation-next-button" onclick="
+                  const s = document.querySelectorAll('#src-pills li').length;
+                  const c = document.getElementById('cc-pills').innerText;
+                  if (s && c.includes('India (+91)')) {
+                    document.body.innerHTML = '<h2>Thank you for applying!</h2>';
+                  }
+                ">Save and Continue</button>
+              </div>
+              <div id="popup" role="listbox" style="display:none;"></div>
+              <script>
+                const popup = document.getElementById('popup');
+                const srcInp = document.getElementById('srcInp');
+                const ccInp = document.getElementById('ccInp');
+                function showSrcCategories() {
+                  popup.style.display = 'block';
+                  popup.innerHTML = `
+                    <div role="option" data-automation-id="promptOption" onclick="openCareerSub()">Career Site</div>
+                    <div role="option" data-automation-id="promptOption">Event</div>`;
+                }
+                window.openCareerSub = function() {
+                  popup.innerHTML = '<div>Searching...</div>';
+                  setTimeout(() => {
+                    popup.innerHTML = `
+                      <div role="option" data-automation-id="backButton">Back</div>
+                      <div role="option"><div data-automation-id="promptOption" onclick="pickSrc('blackrock.com Career Website')">blackrock.com Career Website</div></div>`;
+                  }, 400);
+                };
+                window.pickSrc = function(txt) {
+                  popup.style.display = 'none';
+                  setTimeout(() => {
+                    document.getElementById('src-pills').innerHTML = `<li data-uxi-widget-type="selectinputlistitem">${txt}</li>`;
+                  }, 350);
+                };
+                window.pickCountry = function(txt) {
+                  popup.style.display = 'none';
+                  setTimeout(() => {
+                    document.getElementById('cc-pills').innerHTML = `<li data-automation-id="selectedItem" data-uxi-widget-type="selectinputlistitem">${txt}</li>`;
+                  }, 600);
+                };
+                srcInp.addEventListener('click', showSrcCategories);
+                ccInp.addEventListener('click', () => {
+                  popup.style.display = 'block';
+                  popup.innerHTML = `<div role="option" data-automation-id="promptOption">United States of America (+1)</div>`;
+                });
+                ccInp.addEventListener('keydown', (e) => {
+                  if (e.key === 'Enter' && ccInp.value.toLowerCase().includes('india')) {
+                    popup.style.display = 'block';
+                    popup.innerHTML = `<div role="option" data-automation-id="promptOption" onclick="pickCountry('India (+91)')">India (+91)</div>`;
+                  }
+                });
+              </script>
+            </body></html>"""
+        )
+        out_wd3 = await run_workday_flow(
+            page=pg3,
+            job_id="wd_sel",
+            profile=profile,
+            resolver=FieldResolver(profile=profile, db=db),
+            resume_pdf_path=None,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _l, _m: None,
+        )
+        assert out_wd3.status == JobStatus.SUBMITTED
+        assert "India (+91)" in (await pg3.content()) or out_wd3.filled_summary.get("Country Phone Code")
         await b.close()

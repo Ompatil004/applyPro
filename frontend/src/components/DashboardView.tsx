@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
+  ArrowUp,
   CheckCircle2,
   Clock,
   CornerDownLeft,
@@ -712,6 +713,14 @@ export function DashboardView({
                             onClick={() => setRemoteTick((t) => t + 1)}
                           >
                             <RefreshCw size={13} /> Refresh
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={remoteBusy}
+                            onClick={() => void handleRemoteAction({ action: "scroll", delta_y: -450 })}
+                          >
+                            <ArrowUp size={13} /> Up
                           </button>
                           <button
                             type="button"
