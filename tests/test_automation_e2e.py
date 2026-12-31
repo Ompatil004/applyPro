@@ -1416,10 +1416,10 @@ async def test_universal_register_signin_and_workday_step2_and_loop_breaker(
                 <label for="fn">First Name</label><input id="fn" name="firstName" type="text" />
                 <label for="ln">Last Name</label><input id="ln" name="lastName" type="text" />
                 <label for="cc">Country phone code *</label>
-                <select id="cc" required><option value="">Select an option</option><option value="US">United States (+1)</option><option value="IN">India (+91)</option></select>
+                <a id="cc" role="button" aria-haspopup="listbox" onclick="openRegMenu('cc', ['Select an option', 'United States (+1)', 'India (+91)'])">Select an option</a>
                 <label for="ph">Phone number *</label><input id="ph" type="tel" required />
                 <label for="cty">Country *</label>
-                <select id="cty" onchange="if(this.value==='India'){ document.getElementById('st').innerHTML='<option value=MH>Maharashtra</option>'; }" required><option value="">Select</option><option value="India">India</option></select>
+                <a id="cty" role="button" aria-haspopup="listbox" onclick="openRegMenu('cty', ['Select an option', 'United States', 'India'])">Select an option</a>
                 <label for="st">State/Province *</label>
                 <select id="st" required><option value="">Select</option></select>
                 <label for="em">Username / Email</label><input id="em" name="username" type="text" />
@@ -1428,19 +1428,32 @@ async def test_universal_register_signin_and_workday_step2_and_loop_breaker(
                 <label><input id="agree" type="checkbox" /> I agree to the privacy policy</label>
                 <button type="submit">Register</button>
               </form>
+              <div id="regMenu" role="listbox" style="display:none;"></div>
               <script>
+                window.openRegMenu = function(targetId, opts) {
+                  const m = document.getElementById('regMenu');
+                  m.style.display = 'block';
+                  m.innerHTML = opts.map(o => `<li onclick="pickRegOpt('${targetId}', this.innerText)">${o}</li>`).join('');
+                };
+                window.pickRegOpt = function(targetId, val) {
+                  document.getElementById(targetId).innerText = val;
+                  document.getElementById('regMenu').style.display = 'none';
+                  if (targetId === 'cty' && val === 'India') {
+                    document.getElementById('st').innerHTML = '<option value="MH">Maharashtra</option>';
+                  }
+                };
                 document.getElementById('regForm').addEventListener('submit', function(e) {
                   e.preventDefault();
                   const fn = document.getElementById('fn').value;
-                  const cc = document.getElementById('cc').value;
+                  const cc = document.getElementById('cc').innerText.trim();
                   const ph = document.getElementById('ph').value;
-                  const cty = document.getElementById('cty').value;
+                  const cty = document.getElementById('cty').innerText.trim();
                   const st = document.getElementById('st').value;
                   const em = document.getElementById('em').value;
                   const p1 = document.getElementById('p1').value;
                   const p2 = document.getElementById('p2').value;
                   const ok = document.getElementById('agree').checked;
-                  if (fn && cc === 'IN' && ph && cty === 'India' && st === 'MH' && em && p1 && p1 === p2 && ok) {
+                  if (fn && cc.includes('+91') && ph && cty === 'India' && st === 'MH' && em && p1 && p1 === p2 && ok) {
                     document.body.innerHTML = '<h2>Personal Information</h2><input name="city" />';
                   }
                 });

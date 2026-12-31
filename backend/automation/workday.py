@@ -207,7 +207,7 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
             let idx = 0;
             const seenRadioGroups = new Set();
 
-            const controls = document.querySelectorAll('input, textarea, select, button[aria-haspopup="listbox"], [role="combobox"], [role="checkbox"], [role="radio"]');
+            const controls = document.querySelectorAll('input, textarea, select, [aria-haspopup="listbox"], [role="combobox"], [role="checkbox"], [role="radio"]');
             for (const el of controls) {
                 const tag = el.tagName.toLowerCase();
                 const type = (el.getAttribute('type') || '').toLowerCase();
@@ -323,10 +323,10 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
                 } else if (type === 'checkbox' || el.getAttribute('role') === 'checkbox') {
                     fieldType = 'checkbox';
                     currentVal = (el.checked || el.getAttribute('aria-checked') === 'true') ? 'true' : '';
-                } else if (tag === 'button' || el.getAttribute('role') === 'combobox') {
+                } else if (tag === 'button' || el.getAttribute('role') === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {
                     fieldType = 'listbox';
                     currentVal = (el.innerText || el.value || '').trim();
-                    if (/^select one$/i.test(currentVal)) currentVal = '';
+                    if (/^(?:select(?:\\s+an?\\s+option|\\s+one)?|choose\\b|--)/i.test(currentVal)) currentVal = '';
                 } else if (el.getAttribute('data-uxi-widget-type') === 'selectinput' || el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]')) {
                     fieldType = 'selectinput';
                     const msBox = el.closest('[data-automation-id="multiselectInputContainer"]')
@@ -851,16 +851,21 @@ async def _fill_control(
             await page.keyboard.press("Escape")
             await page.wait_for_timeout(120)
             await loc.click(force=True, timeout=3000)
-            await page.wait_for_timeout(450)
-            listbox_opts = page.locator('[role="listbox"] [role="option"], [data-automation-id="promptOption"]')
+            listbox_opts = page.locator('[role="listbox"] [role="option"], [role="listbox"] li, [role="listbox"] a, [data-automation-id="promptOption"]')
+            for _ in range(4):
+                await page.wait_for_timeout(300)
+                if await listbox_opts.count() > 0:
+                    break
             cnt = await listbox_opts.count()
             opt_items: list[tuple[int, str]] = []
             for i in range(cnt):
                 txt = (await listbox_opts.nth(i).inner_text()).strip()
-                if txt and not re.match(r"^(?:select one|searching\.\.\.|loading)$", txt, re.I):
+                if txt and not re.match(r"^(?:select(?:\s+an?\s+option|\s+one)?|searching\.\.\.|loading)$", txt, re.I):
                     opt_items.append((i, txt))
             opt_texts = [t for _, t in opt_items]
             matched_opt = FieldResolver._match_option(value, opt_texts) if opt_texts else value
+            if matched_opt == value and country_hint and any(tok in label.lower() for tok in ("country phone", "phone country", "dial code")):
+                matched_opt = FieldResolver._match_option(country_hint, opt_texts)
             target_low = value.strip().lower()
             matched_low = matched_opt.strip().lower()
             for i, txt in opt_items:
