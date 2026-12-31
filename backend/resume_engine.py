@@ -40,23 +40,49 @@ KNOWN_SKILLS = [
 ]
 
 _JD_STOPWORDS = {
-    "about", "above", "across", "after", "all", "also", "and", "any", "application",
-    "apply", "are", "as", "at", "be", "because", "been", "being", "between", "both",
-    "build", "building", "but", "by", "can", "candidate", "collaborate", "company",
-    "create", "data", "day", "degree", "design", "develop", "developer", "development",
-    "do", "email", "engineer", "engineering", "environment", "equal", "experience",
-    "fast", "first", "for", "from", "good", "great", "has", "have", "help", "high",
-    "how", "ideal", "impact", "in", "including", "into", "is", "it", "job", "join",
-    "knowledge", "last", "lead", "linkedin", "looking", "make", "may", "more", "most",
-    "must", "name", "new", "not", "of", "on", "one", "opportunity", "optional", "or",
-    "other", "our", "out", "over", "people", "phone", "platform", "please", "preferred",
-    "product", "products", "profile", "qualifications", "related", "required",
-    "requirements", "responsibilities", "resume", "role", "scale", "select", "service",
-    "services", "skills", "software", "solutions", "strong", "submit", "support",
-    "system", "systems", "team", "teams", "technical", "technology", "that", "the",
-    "their", "them", "this", "through", "to", "tools", "understanding", "us", "use",
-    "using", "we", "well", "what", "who", "will", "with", "work", "working", "world",
-    "years", "you", "your",
+    "about", "above", "across", "actively", "activities", "after", "all", "also", "amp",
+    "and", "any", "application", "applications", "apply", "are", "as", "assets", "at",
+    "audience", "be", "because", "been", "being", "benefits", "best", "better",
+    "between", "both", "brand", "build", "building", "business", "but", "by", "can",
+    "candidate", "center", "client", "clients", "closely", "collaborate",
+    "collaborating", "commitment", "company", "component", "components", "continuous",
+    "continuously", "core", "create", "daily", "data", "day", "degree", "delivery",
+    "design", "develop", "developer", "development", "digital", "do", "drive", "email",
+    "employees", "engage", "engineer", "engineering", "entire", "environment", "equal",
+    "exciting", "experience", "experiences", "external", "fast", "features", "firm",
+    "first", "focus", "for", "forward", "frameworks", "from", "function", "functions",
+    "global", "goal", "good", "great", "growing", "has", "have", "help", "helping",
+    "high", "how", "hybrid", "ideal", "impact", "improve", "in", "inception",
+    "including", "innovate", "into", "investors", "is", "it", "job", "join",
+    "knowledge", "last", "launch", "lead", "leads", "learn", "least", "leveraging",
+    "line", "linkedin", "looking", "make", "managers", "marketing", "may", "mobile",
+    "model", "models", "more", "most", "multi", "must", "name", "new", "not", "of",
+    "on", "one", "open", "operations", "opportunity", "optional", "or", "other", "our",
+    "out", "over", "owners", "part", "people", "phone", "platform", "platforms",
+    "please", "preferred", "processes", "product", "products", "profile", "project",
+    "projects", "qualifications", "refining", "related", "required", "requirements",
+    "responsibilities", "results", "resume", "roadmap", "role", "roles", "scale",
+    "scaled", "sdlc", "seeks", "select", "serve", "service", "services", "skills",
+    "software", "solutions", "spearheading", "standards", "status", "strong",
+    "submit", "support", "supporting", "system", "systems", "team", "teams",
+    "technical", "technology", "technologies", "testing", "that", "the", "their",
+    "them", "this", "through", "time", "to", "tools", "understanding", "us", "use",
+    "user", "users", "using", "various", "vendors", "vision", "ways", "we", "web",
+    "well", "what", "when", "where", "which", "while", "who", "will", "willing",
+    "with", "work", "working", "world", "years", "you", "your",
+}
+
+_SKILL_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "html": ("html", "html5"),
+    "css": ("css", "css3"),
+    "react": ("react", "react.js", "reactjs"),
+    "node.js": ("node.js", "nodejs", "node js"),
+    "express": ("express", "express.js", "expressjs"),
+    "next.js": ("next.js", "nextjs"),
+    "postgres": ("postgres", "postgresql"),
+    "postgresql": ("postgresql", "postgres"),
+    "go": ("go", "golang"),
+    "golang": ("golang", "go"),
 }
 
 _jinja_env = Environment(
@@ -246,9 +272,14 @@ async def parse_resume_to_profile(
         return base
 
 
-def extract_job_keywords(job_description: str, job_title: str = "") -> list[str]:
+def extract_job_keywords(job_description: str, job_title: str = "", company: str = "") -> list[str]:
     combined = f"{job_title}\n{job_description}"
     lower = combined.lower()
+    company_tokens = {
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z][A-Za-z0-9+#.-]{2,}", company or "")
+        if len(tok) >= 3
+    }
     keywords: list[str] = []
     seen: set[str] = set()
 
@@ -267,7 +298,7 @@ def extract_job_keywords(job_description: str, job_title: str = "") -> list[str]
     counts: dict[str, int] = {}
     for token in re.findall(r"[A-Za-z][A-Za-z0-9+#.-]{2,}", combined):
         low = token.lower().strip(".")
-        if low in _JD_STOPWORDS or len(low) < 3:
+        if low in _JD_STOPWORDS or low in company_tokens or len(low) < 3:
             continue
         counts[low] = counts.get(low, 0) + 1
 
@@ -305,8 +336,9 @@ def compute_match_score(
     profile: MasterProfile,
     job_description: str,
     job_title: str = "",
+    company: str = "",
 ) -> tuple[int, list[str], list[str]]:
-    keywords = extract_job_keywords(job_description, job_title)
+    keywords = extract_job_keywords(job_description, job_title, company=company)
     if not keywords:
         return 75, [], []
 
@@ -314,8 +346,13 @@ def compute_match_score(
     matched: list[str] = []
     missing: list[str] = []
     for kw in keywords:
-        pattern = r"(?<![a-z0-9])" + re.escape(kw.lower()) + r"(?![a-z0-9])"
-        if re.search(pattern, corpus):
+        low_kw = kw.lower()
+        variants = _SKILL_SYNONYMS.get(low_kw, (low_kw,))
+        hit = any(
+            re.search(r"(?<![a-z0-9])" + re.escape(var) + r"(?![a-z0-9])", corpus)
+            for var in variants
+        )
+        if hit:
             matched.append(kw)
         else:
             missing.append(kw)
@@ -335,7 +372,7 @@ def _deterministic_tailor(
     company: str,
     job_description: str,
 ) -> TailoredResumeData:
-    score, matched, missing = compute_match_score(profile, job_description, job_title)
+    score, matched, missing = compute_match_score(profile, job_description, job_title, company=company)
     keywords = matched + missing
 
     # Reorder skills so JD-matched skills come first within each category

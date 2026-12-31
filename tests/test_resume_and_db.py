@@ -241,6 +241,23 @@ async def test_latex_tailoring_and_compile_mock(tmp_path: Path, monkeypatch: pyt
     assert tailored_tex.index("FastAPI microservices containerized with Docker") < tailored_tex.index("dashboard cards")
     # Never injects unverified missing skill Kubernetes into LaTeX skills
     assert "Kubernetes" not in tailored_tex
+    # Hyphenated prose must not get partially bolded on non-skill words like 'real-time'
+    assert "real-\\textbf{time}" not in tailored_tex
+    assert "\\textbf{web}" not in tailored_tex
+
+    # HTML5 / CSS3 synonyms match html / css in compute_match_score
+    syn_score, syn_matched, syn_missing = compute_match_score(
+        _sample_profile() if False else MasterProfile(
+            personal=profile.personal,
+            skills=[SkillCategory(category="Frontend", items=["HTML5", "CSS3", "React.js"])],
+        ),
+        "Need HTML, CSS, React developer with real-time web experience.",
+        "Front-end Developer",
+    )
+    assert "html" in syn_matched
+    assert "css" in syn_matched
+    assert "html" not in syn_missing
+    assert "time" not in syn_matched and "time" not in syn_missing
 
     # Missing compiler fails safely without throwing
     monkeypatch.setattr(latex_mod, "find_latex_compiler", lambda prefer_xelatex=False: None)

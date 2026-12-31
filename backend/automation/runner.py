@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
 
-from backend.automation.base import FieldResolver, extract_job_details, save_screenshot
+from backend.automation.base import FieldResolver, dismiss_cookie_banners, extract_job_details, save_screenshot, try_click_apply_button
 from backend.automation.detector import detect_platform
 from backend.automation.generic_ats import run_generic_ats_flow
 from backend.automation.workday import AutomationOutcome, run_workday_flow
@@ -281,9 +281,11 @@ class AutomationManager:
 
                 tailored = None
                 source_mode = ""
+                saved_tex_path: Optional[str] = None
+                pending_warnings: list[str] = []
 
                 if not job.tailor_resume:
-                    score, matched, missing = compute_match_score(profile, job.job_description, job.title)
+                    score, matched, missing = compute_match_score(profile, job.job_description, job.title, company=job.company)
                     tailored = await tailor_resume(
                         profile=profile,
                         job_title="",
@@ -301,7 +303,7 @@ class AutomationManager:
                         if profile.base_resume_latex.strip():
                             tex_path.write_text(profile.base_resume_latex, encoding="utf-8")
                             self.db.save_job_resume_tex(job.id, profile.base_resume_latex)
-                            job.tailored_resume_tex_path = str(tex_path)
+                            saved_tex_path = str(tex_path)
                         tailored.tailoring_notes = [
                             f"Used exact Master Resume PDF ({profile.base_resume_filename or 'master_resume.pdf'}) without tailoring."
                         ]
@@ -312,7 +314,7 @@ class AutomationManager:
                             tex_path.write_text(profile.base_resume_latex, encoding="utf-8")
                             self.db.save_job_resume_tex(job.id, profile.base_resume_latex)
                             self.db.save_job_resume_pdf(job.id, pdf_path.read_bytes())
-                            job.tailored_resume_tex_path = str(tex_path)
+                            saved_tex_path = str(tex_path)
                             tailored.tailoring_notes = [f"Compiled Master LaTeX resume ({compiler}) without keyword changes."]
                             source_mode = "master_pdf"
                         else:
@@ -353,7 +355,7 @@ class AutomationManager:
 
                     tex_path.write_text(tailored_tex, encoding="utf-8")
                     self.db.save_job_resume_tex(job.id, tailored_tex)
-                    job.tailored_resume_tex_path = str(tex_path)
+                    saved_tex_path = str(tex_path)
 
                     if ok:
                         self.db.save_job_resume_pdf(job.id, pdf_path.read_bytes())
@@ -362,18 +364,12 @@ class AutomationManager:
                         pdf_path.write_bytes(master_pdf_bytes)
                         self.db.save_job_resume_pdf(job.id, master_pdf_bytes)
                         source_mode = "master_pdf"
-                        job.logs.append(
-                            JobLogEntry(
-                                level="warning",
-                                message=f"LaTeX compiler unavailable or errored ({compile_err}); used Master PDF fallback.",
-                            )
+                        pending_warnings.append(
+                            f"LaTeX compiler unavailable or errored ({compile_err}); prepared tailored .tex & used Master PDF fallback."
                         )
                     else:
-                        job.logs.append(
-                            JobLogEntry(
-                                level="warning",
-                                message=f"LaTeX compile failed ({compile_err}); falling back to HTML resume PDF.",
-                            )
+                        pending_warnings.append(
+                            f"LaTeX compile failed ({compile_err}); falling back to HTML resume PDF."
                         )
                 else:
                     tailored = await tailor_resume(
@@ -409,7 +405,10 @@ class AutomationManager:
                 job.tailoring_notes = tailored.tailoring_notes
                 job.tailored_resume_json_path = str(json_path)
                 job.tailored_resume_pdf_path = str(pdf_path)
+                job.tailored_resume_tex_path = saved_tex_path
                 job.resume_source_mode = source_mode
+                for warn_msg in pending_warnings:
+                    job.logs.append(JobLogEntry(level="warning", message=warn_msg))
                 mode_label = (
                     "Exact Master PDF"
                     if source_mode == "master_pdf"
@@ -443,6 +442,26 @@ class AutomationManager:
             )
 
             assert page is not None
+            if not is_resumed_page and job.platform != "Workday":
+                await dismiss_cookie_banners(page)
+                pages_before = len(context.pages)
+                await try_click_apply_button(page, log)
+                await page.wait_for_timeout(1200)
+                if len(context.pages) > pages_before:
+                    newest = context.pages[-1]
+                    if not newest.is_closed() and newest.url and newest.url != "about:blank":
+                        page = newest
+                        try:
+                            await page.wait_for_load_state("domcontentloaded", timeout=15000)
+                        except Exception:
+                            pass
+                new_platform = detect_platform(page.url, "")
+                if new_platform != job.platform and new_platform != "Career Portal":
+                    job = self.db.get_job(job_id) or job
+                    job.platform = new_platform
+                    job.logs.append(JobLogEntry(level="info", message=f"Application redirected to {new_platform}."))
+                    self._emit_job(job)
+
             if job.platform == "Workday":
                 outcome: AutomationOutcome = await run_workday_flow(
                     page=page,

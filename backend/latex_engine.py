@@ -10,7 +10,7 @@ from typing import Optional
 
 from backend.llm_client import LLMClient
 from backend.models import MasterProfile, TailoredResumeData
-from backend.resume_engine import _deterministic_tailor, _relevance_score, compute_match_score
+from backend.resume_engine import KNOWN_SKILLS, _deterministic_tailor, _relevance_score, compute_match_score
 
 
 def find_latex_compiler(prefer_xelatex: bool = False) -> Optional[str]:
@@ -260,11 +260,12 @@ def _update_summary_section(section_body: str, job_title: str, matched: list[str
     updated = section_body
     changed = False
 
-    # Bold matched skills already present in Summary before rewriting the target role clause
-    for kw in matched[:8]:
-        if len(kw) < 3 or kw.lower() in {"backend", "frontend", "fullstack", "engineer", "developer", "software"}:
+    # Bold recognized technical skills already present in Summary before rewriting target role clause
+    known_set = {s.lower() for s in KNOWN_SKILLS}
+    for kw in matched[:10]:
+        if kw.lower() not in known_set:
             continue
-        pattern = re.compile(r"(?<![\\A-Za-z0-9{])(" + re.escape(kw) + r")(?![A-Za-z0-9}])", re.I)
+        pattern = re.compile(r"(?<![\\A-Za-z0-9{-])(" + re.escape(kw) + r"(?:3|5|\.js)?)(?![A-Za-z0-9}-])", re.I)
 
         def _bold_if_plain(m: re.Match[str]) -> str:
             start = m.start()
@@ -303,7 +304,7 @@ def tailor_latex_deterministic(
     job_description: str,
 ) -> tuple[str, list[str]]:
     """Deterministically prioritize relevant sections, skills, and bullets inside user LaTeX."""
-    score, matched, missing = compute_match_score(profile, job_description, job_title)
+    score, matched, missing = compute_match_score(profile, job_description, job_title, company=company)
     keywords = matched + missing
     if not keywords and not job_title.strip():
         return base_tex, ["Kept Master LaTeX unchanged (no job description keywords extracted)."]

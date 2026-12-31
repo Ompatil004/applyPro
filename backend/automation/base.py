@@ -517,6 +517,8 @@ async def try_click_apply_button(page: Page, log_fn: Callable[[str, str], None])
         '[data-automation-id="adventureButton"]',
         'a[data-automation-id="applyManually"]',
         'button[data-automation-id="applyManually"]',
+        'a:has-text("Apply Manually")',
+        'button:has-text("Apply Manually")',
         'a:has-text("Apply Now")',
         'button:has-text("Apply Now")',
         'a:has-text("Apply for this job")',

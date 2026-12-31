@@ -709,6 +709,38 @@ async def verify_submission_outcome(
     return "confirmed", "Form submitted and transitioned away cleanly."
 
 
+async def _wait_for_workday_ready(page: Page, timeout_ms: int = 8000) -> None:
+    """Wait briefly for Workday's React SPA to hydrate before inspecting controls."""
+    checks = max(1, timeout_ms // 600)
+    for _ in range(checks):
+        ready = await page.evaluate(
+            """() => {
+                const txt = (document.body?.innerText || '').toLowerCase();
+                if (txt.includes('security check') || txt.includes('verify you are human') || txt.includes('apply manually')) return true;
+                const sels = [
+                    '[data-automation-id="adventureButton"]',
+                    '[data-automation-id="applyManually"]',
+                    '[data-automation-id="signInContent"]',
+                    '[data-automation-id="createAccountSubmitButton"]',
+                    '[data-automation-id="bottom-navigation-next-button"]',
+                    'input[type="email"]',
+                    'input[type="password"]',
+                    'input[type="file"]',
+                    'input[type="text"]'
+                ];
+                return sels.some(s => {
+                    const el = document.querySelector(s);
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    return st.display !== 'none' && st.visibility !== 'hidden' && (el.offsetWidth > 0 || el.offsetHeight > 0);
+                });
+            }"""
+        )
+        if ready:
+            return
+        await page.wait_for_timeout(600)
+
+
 async def run_workday_flow(
     page: Page,
     job_id: str,
@@ -721,7 +753,11 @@ async def run_workday_flow(
 ) -> AutomationOutcome:
     filled_summary: dict[str, str] = {}
 
-    await try_click_apply_button(page, log_fn)
+    await _wait_for_workday_ready(page)
+    await dismiss_cookie_banners(page)
+    clicked_apply = await try_click_apply_button(page, log_fn)
+    if clicked_apply:
+        await _wait_for_workday_ready(page)
 
     for step in range(1, 11):
         await page.wait_for_timeout(1000)

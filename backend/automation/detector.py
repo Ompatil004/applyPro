@@ -37,18 +37,26 @@ async def detect_captcha_or_block(page: Page) -> Optional[str]:
                     return r.width > 12 && r.height > 12;
                 };
 
+                const titleLow = (document.title || '').toLowerCase();
                 const bodyText = (document.body?.innerText || '').toLowerCase();
                 const blockPhrases = [
                     'verify you are human',
                     'are you a robot',
                     'complete the security check',
                     'checking your browser before accessing',
-                    'attention required! | cloudflare'
+                    'attention required! | cloudflare',
+                    'enable javascript and cookies to continue'
                 ];
                 for (const phrase of blockPhrases) {
                     if (bodyText.includes(phrase)) {
                         return `Human verification gate detected ("${phrase}").`;
                     }
+                }
+                if (
+                    (bodyText.includes('security check') && (bodyText.includes('support id') || titleLow.includes('just a moment'))) ||
+                    (titleLow.includes('just a moment') && bodyText.length < 400)
+                ) {
+                    return 'Security / bot verification check detected ("Security Check").';
                 }
 
                 // Active visual challenge popups (e.g. reCAPTCHA image grid)

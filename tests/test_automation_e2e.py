@@ -937,3 +937,46 @@ Engineer building web applications, seeking a software engineering role.
     saved_tex = db.get_job_resume_tex(job_tex.id) or ""
     assert "\\textbf{Languages:}" in saved_tex
     assert loaded_tex.status == JobStatus.SUBMITTED
+
+    # 3. External career portal redirecting to Workday Sign-In & Security Check detection
+    from playwright.async_api import async_playwright as _ap
+
+    async with _ap() as p:
+        b = await p.chromium.launch(headless=True)
+        pg = await b.new_page()
+        await pg.set_content("<html><head><title>Just a moment...</title></head><body><p>Security Check</p><p>Support ID: abc123</p></body></html>")
+        sec_msg = await detect_captcha_or_block(pg)
+        assert sec_msg is not None and "Security Check" in sec_msg
+
+        # Mock Career Portal Apply -> Workday chooser ('Apply Manually') -> Workday signInContent
+        pg2 = await b.new_page()
+        await pg2.set_content(
+            """<!DOCTYPE html><html><head><title>Associate, Front-end Developer</title></head><body>
+              <div id="portal-landing">
+                <a href="#wd" onclick="event.preventDefault(); document.getElementById('portal-landing').style.display='none'; setTimeout(() => { document.getElementById('wd-start').style.display='block'; }, 300);">Apply Now</a>
+              </div>
+              <div id="wd-start" data-automation-id="workdayApplication" style="display:none;">
+                <h2>Start Your Application</h2>
+                <button type="button" onclick="document.getElementById('wd-start').style.display='none'; document.getElementById('wd-signin').style.display='block';">Apply Manually</button>
+              </div>
+              <div id="wd-signin" data-automation-id="signInContent" style="display:none;">
+                <input type="email" /><input type="password" />
+                <button data-automation-id="signInSubmitButton">Sign In</button>
+              </div>
+            </body></html>"""
+        )
+        from backend.automation.workday import run_workday_flow
+
+        out_wd = await run_workday_flow(
+            page=pg2,
+            job_id="wd_redir",
+            profile=profile,
+            resolver=FieldResolver(profile=profile, db=db),
+            resume_pdf_path=None,
+            auto_submit=False,
+            confidence_threshold=0.78,
+            log_fn=lambda _l, _m: None,
+        )
+        assert out_wd.status == JobStatus.WAITING_USER
+        assert "sign-in" in out_wd.pause_reason.lower()
+        await b.close()
