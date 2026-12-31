@@ -103,21 +103,27 @@ class FieldResolver:
             return ResolvedField(p.country, 0.95 if p.country else 0.0, "profile")
 
         # Work authorization & common screening questions
-        if any(tok in q for tok in (" authorized to work ", " legally authorized ", " eligible to work ", " work authorization ")):
+        if any(tok in q for tok in (" authorized to work ", " legally authorized ", " eligible to work ", " legally permitted ", " work authorization ")):
             ans = "Yes" if d.work_authorized else "No"
             return ResolvedField(self._match_option(ans, options), 0.94, "defaults")
         if any(tok in q for tok in (" sponsorship ", " visa sponsor ", " require sponsorship ", " immigration sponsorship ")):
             ans = "Yes" if d.requires_sponsorship else "No"
             return ResolvedField(self._match_option(ans, options), 0.94, "defaults")
-        if " relocate " in q or " relocation " in q:
+        if " 18 years " in q or " legal age " in q or " at least 18 " in q:
+            return ResolvedField(self._match_option("Yes", options), 0.92, "defaults")
+        if " background check " in q:
+            return ResolvedField(self._match_option("Yes", options), 0.90, "defaults")
+        if " relocate " in q or " relocation " in q or " willing to travel " in q or " commute " in q:
             ans = "Yes" if d.willing_to_relocate else "No"
             return ResolvedField(self._match_option(ans, options), 0.90, "defaults")
         if any(tok in q for tok in (" worked here before ", " previously worked ", " former employee ", " worked for ")):
             ans = "Yes" if d.worked_here_before else "No"
             return ResolvedField(self._match_option(ans, options), 0.90, "defaults")
-        if " how did you hear " in q or " referral source " in q or " source " == norm_label:
+        if " how did you hear " in q or " hear about " in q or " referral source " in q or " source " == norm_label:
             return ResolvedField(self._match_option(d.how_did_you_hear, options), 0.88, "defaults")
-        if " notice period " in q:
+        if " notice period " in q or " immediately available " in q or " available to join " in q:
+            if " immediately " in q and field_type in ("radio", "select", "listbox"):
+                return ResolvedField(self._match_option("Yes", options), 0.88, "defaults")
             return ResolvedField(self._match_option(d.notice_period, options), 0.88 if d.notice_period else 0.0, "defaults")
         if " start date " in q or " earliest start " in q or " available to start " in q:
             return ResolvedField(d.earliest_start_date or d.notice_period, 0.84 if (d.earliest_start_date or d.notice_period) else 0.0, "defaults")
@@ -154,7 +160,10 @@ class FieldResolver:
         if any(tok in q for tok in (" major field of study ", " field of study ", " major ", " branch ", " specialisation ", " specialization ")):
             field = self.profile.education[0].field_of_study if self.profile.education else ""
             return ResolvedField(field, 0.86 if field else 0.0, "profile")
-        if " gpa " in q:
+        if " graduation year " in q or " year of passing " in q or " passing year " in q:
+            yr = self.profile.education[0].end_date if self.profile.education else ""
+            return ResolvedField(self._match_option(yr, options), 0.86 if yr else 0.0, "profile")
+        if " gpa " in q or " cgpa " in q or " percentage " in q:
             gpa = self.profile.education[0].gpa if self.profile.education else ""
             return ResolvedField(gpa, 0.86 if gpa else 0.0, "profile")
         if " current company " in q or " current employer " in q:
@@ -174,15 +183,22 @@ class FieldResolver:
         if " disability " in q:
             return ResolvedField(self._match_option(d.disability_status, options), 0.90, "defaults")
 
-        # Terms / Privacy consent checkboxes
-        if field_type == "checkbox" and any(tok in q for tok in (" agree ", " consent ", " terms ", " privacy ", " certify ", " acknowledge ")):
-            return ResolvedField("true", 0.90, "defaults")
+        # Terms / Privacy consent checkboxes & acknowledgment radios
+        if any(tok in q for tok in (" agree ", " consent ", " terms ", " privacy ", " certify ", " acknowledge ", " declaration ")):
+            if field_type == "checkbox":
+                return ResolvedField("true", 0.90, "defaults")
+            if field_type in ("radio", "select", "listbox") and options:
+                for positive in ("Yes", "I agree", "Agree", "Accept", "I acknowledge", "True"):
+                    matched = self._match_option(positive, options)
+                    if matched != positive or positive.lower() in [o.strip().lower() for o in options]:
+                        return ResolvedField(matched, 0.88, "defaults")
 
         # 3. Saved Q&A Knowledge Base
         qa_entry, qa_score = self.db.find_best_qa_match(label)
-        if qa_entry and qa_score >= 0.72:
+        if qa_entry and (qa_score >= 0.72 or (options and qa_score >= 0.62)):
             matched_val = self._match_option(qa_entry.answer, options) if options else qa_entry.answer
-            return ResolvedField(matched_val, qa_score, "qa_bank")
+            if not options or matched_val in options:
+                return ResolvedField(matched_val, max(qa_score, 0.80) if options else qa_score, "qa_bank")
 
         return ResolvedField("", 0.0, "none")
 
@@ -454,8 +470,25 @@ async def find_first_visible(page: Page, selector: str) -> Optional[Any]:
     return None
 
 
+async def eval_with_nav_retry(page: Page, script: str, arg: Any = None, retries: int = 2) -> Any:
+    """Run page.evaluate safely even if a transient reload/navigation destroys context once."""
+    for attempt in range(retries + 1):
+        try:
+            return await page.evaluate(script) if arg is None else await page.evaluate(script, arg)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if attempt < retries and ("execution context" in msg or "cannot find context" in msg or "navigation" in msg):
+                await page.wait_for_timeout(900)
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=8000)
+                except Exception:
+                    pass
+                continue
+            raise
+
+
 async def dismiss_cookie_banners(page: Page) -> None:
-    """Dismiss visible cookie consent overlays so they do not cover form checkboxes or Submit buttons."""
+    """Dismiss visible cookie consent overlays and wait cleanly for any delayed consent-triggered reload."""
     button_labels = [
         "Agree to necessary",
         "Accept necessary",
@@ -469,7 +502,8 @@ async def dismiss_cookie_banners(page: Page) -> None:
     ]
     for label in button_labels:
         try:
-            clicked = await page.evaluate(
+            clicked = await eval_with_nav_retry(
+                page,
                 """(lbl) => {
                     const targetLow = lbl.toLowerCase();
                     const isVis = (el) => {
@@ -497,10 +531,24 @@ async def dismiss_cookie_banners(page: Page) -> None:
                 label,
             )
             if clicked:
-                # Some portals (e.g., Avature CookieBanner) schedule a full page reload ~1s after saving consent
-                await page.wait_for_timeout(1600)
+                # Some portals (e.g., Avature CookieBanner) POST consent then trigger window.location.reload() ~1s later.
+                # Listen briefly for load/navigation so we finish reloading before scanning DOM.
+                reload_fired = False
+
+                def _on_load() -> None:
+                    nonlocal reload_fired
+                    reload_fired = True
+
                 try:
-                    await page.wait_for_load_state("domcontentloaded", timeout=8000)
+                    page.once("load", _on_load)
+                except Exception:
+                    pass
+                for _ in range(7):
+                    await page.wait_for_timeout(400)
+                    if reload_fired:
+                        break
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=10000)
                 except Exception:
                     pass
                 await page.wait_for_timeout(450)
@@ -511,13 +559,16 @@ async def dismiss_cookie_banners(page: Page) -> None:
 
 async def try_click_apply_button(page: Page, log_fn: Callable[[str, str], None]) -> bool:
     """If the page shows a job listing instead of the form, click Apply / Apply Manually."""
-    # Check if a form is already visible
-    has_form = await page.evaluate(
-        """() => {
-            const inputs = document.querySelectorAll('input[type="file"], input[type="email"], input[name*="first" i], [data-automation-id="bottom-navigation-next-button"]');
-            return Array.from(inputs).some(el => el.offsetWidth > 0 || el.offsetHeight > 0);
-        }"""
-    )
+    try:
+        has_form = await eval_with_nav_retry(
+            page,
+            """() => {
+                const inputs = document.querySelectorAll('input[type="file"], input[type="email"], input[name*="first" i], [data-automation-id="bottom-navigation-next-button"]');
+                return Array.from(inputs).some(el => el.offsetWidth > 0 || el.offsetHeight > 0);
+            }""",
+        )
+    except Exception:
+        return False
     if has_form:
         return False
 
@@ -539,10 +590,15 @@ async def try_click_apply_button(page: Page, log_fn: Callable[[str, str], None])
             loc = await find_first_visible(page, sel)
             if loc is not None:
                 btn_text = (await loc.inner_text()).strip()
-                if len(btn_text) <= 40:
+                btn_low = btn_text.lower()
+                if len(btn_text) <= 40 and not any(bad in btn_low for bad in ("linkedin", "sign in", "log in")):
                     log_fn("info", f"Clicking '{btn_text}' to open application form...")
                     await loc.click()
                     await page.wait_for_timeout(1500)
+                    try:
+                        await page.wait_for_load_state("domcontentloaded", timeout=8000)
+                    except Exception:
+                        pass
                     # Workday or Avature often opens a modal/chooser asking Apply Manually or Upload From Computer
                     chooser = await find_first_visible(
                         page,
@@ -555,6 +611,10 @@ async def try_click_apply_button(page: Page, log_fn: Callable[[str, str], None])
                         log_fn("info", f"Selecting '{chooser_txt}' on application method step...")
                         await chooser.click()
                         await page.wait_for_timeout(1500)
+                        try:
+                            await page.wait_for_load_state("domcontentloaded", timeout=8000)
+                        except Exception:
+                            pass
                     return True
         except Exception:
             continue

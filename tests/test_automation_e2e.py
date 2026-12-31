@@ -1373,3 +1373,140 @@ async def test_avature_cookie_reload_and_with_resume_flow(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_universal_register_signin_and_workday_step2_and_loop_breaker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import backend.automation.base as base_mod
+    import backend.automation.runner as runner_mod
+    from backend.automation.detector import detect_auth_mode
+    from backend.automation.workday import run_workday_flow
+    from backend.models import JobRecord
+
+    monkeypatch.setattr(base_mod, "SCREENSHOTS_DIR", tmp_path / "screenshots")
+    db = Database(db_path=tmp_path / "reg.db")
+    profile = _build_profile()
+    profile.experience[0].start_date = "Dec 2024"
+    profile.experience[0].end_date = "Jan 2025"
+    profile.experience[0].current = False
+    profile.education[0].degree = "B.E."
+    profile.education[0].start_date = "2022"
+    profile.education[0].end_date = "2026"
+    db.save_profile(profile)
+
+    mgr = runner_mod.AutomationManager(db)
+    job_reg = JobRecord(url="https://example.com/apply")
+    db.save_job(job_reg)
+
+    from playwright.async_api import async_playwright as _ap
+
+    async with _ap() as p:
+        browser = await p.chromium.launch(headless=True)
+        pg_reg = await browser.new_page()
+        await pg_reg.set_content(
+            """<!DOCTYPE html><html><head><title>Register</title></head><body>
+              <h2>Create Account</h2>
+              <form id="regForm">
+                <label for="fn">First Name</label><input id="fn" name="firstName" type="text" />
+                <label for="ln">Last Name</label><input id="ln" name="lastName" type="text" />
+                <label for="em">Username / Email</label><input id="em" name="username" type="text" />
+                <label for="p1">Password</label><input id="p1" type="password" />
+                <label for="p2">Confirm Password</label><input id="p2" name="confirmPassword" type="password" />
+                <label><input id="agree" type="checkbox" /> I agree to the privacy policy</label>
+                <button type="submit">Register</button>
+              </form>
+              <script>
+                document.getElementById('regForm').addEventListener('submit', function(e) {
+                  e.preventDefault();
+                  const fn = document.getElementById('fn').value;
+                  const em = document.getElementById('em').value;
+                  const p1 = document.getElementById('p1').value;
+                  const p2 = document.getElementById('p2').value;
+                  const ok = document.getElementById('agree').checked;
+                  if (fn && em && p1 && p1 === p2 && ok) {
+                    document.body.innerHTML = '<h2>Personal Information</h2><input name="city" />';
+                  }
+                });
+              </script>
+            </body></html>"""
+        )
+        assert await detect_auth_mode(pg_reg) == "register"
+        mgr._paused_pages[job_reg.id] = pg_reg
+        st = await mgr.get_paused_browser_status(job_reg.id)
+        assert st["auth_mode"] == "register" and st["is_login_wall"] is True
+
+        res = await mgr.signin_paused_browser(job_reg.id, "user@example.com", "TestPass#123", create_account=False)
+        assert res["signed_in"] is True
+        assert "Personal Information" in (await pg_reg.content())
+
+        # Workday Step 2 (My Experience): Degree fuzzy match + MM/YYYY + loop-breaker capturing _live_options
+        pg_wd2 = await browser.new_page()
+        await pg_wd2.set_content(
+            """<!DOCTYPE html><html><body>
+              <h2 data-automation-id="pageHeaderTitle">My Experience</h2>
+              <div data-automation-id="workExperienceSection">
+                <input data-automation-id="jobTitle" />
+                <input data-automation-id="company" />
+                <input data-automation-id="dateSectionMonth-input" />
+                <input data-automation-id="dateSectionYear-input" />
+                <input data-automation-id="dateSectionMonth-input" />
+                <input data-automation-id="dateSectionYear-input" />
+              </div>
+              <div data-automation-id="educationSection">
+                <input data-automation-id="school" />
+                <button id="degBtn" type="button" aria-haspopup="listbox" onclick="openDegMenu()">Select One</button>
+                <input data-automation-id="dateSectionMonth-input" />
+                <input data-automation-id="dateSectionYear-input" />
+                <input data-automation-id="dateSectionMonth-input" />
+                <input data-automation-id="dateSectionYear-input" />
+              </div>
+              <div>
+                <label for="secBtn">Security Clearance *</label>
+                <button id="secBtn" type="button" aria-haspopup="listbox" required onclick="openClearance()">Select One</button>
+              </div>
+              <div id="menu" role="listbox" style="display:none;"></div>
+              <script>
+                window.openDegMenu = function() {
+                  const m = document.getElementById('menu');
+                  m.style.display = 'block';
+                  m.innerHTML = `<div role="option" onclick="pickDeg(this.innerText)">Bachelor's Degree</div><div role="option">Master's Degree</div>`;
+                };
+                window.pickDeg = function(v) {
+                  document.getElementById('degBtn').innerText = v;
+                  document.getElementById('menu').style.display = 'none';
+                };
+                window.openClearance = function() {
+                  const m = document.getElementById('menu');
+                  m.style.display = 'block';
+                  m.innerHTML = `<div role="option">Secret</div><div role="option">Top Secret</div>`;
+                };
+              </script>
+            </body></html>"""
+        )
+        resolver = FieldResolver(
+            profile=profile,
+            db=db,
+            user_answers={"Security Clearance": "InvalidOption"},
+        )
+        out_wd2 = await run_workday_flow(
+            page=pg_wd2,
+            job_id="wd_step2",
+            profile=profile,
+            resolver=resolver,
+            resume_pdf_path=None,
+            auto_submit=False,
+            confidence_threshold=0.78,
+            log_fn=lambda _l, _m: None,
+        )
+        assert (await pg_wd2.locator('[data-automation-id="educationSection"] #degBtn').inner_text()).strip() == "Bachelor's Degree"
+        assert (await pg_wd2.locator('[data-automation-id="workExperienceSection"] [data-automation-id="dateSectionMonth-input"]').first.input_value()) == "12"
+        assert (await pg_wd2.locator('[data-automation-id="workExperienceSection"] [data-automation-id="dateSectionYear-input"]').first.input_value()) == "2024"
+        assert out_wd2.status == JobStatus.WAITING_USER
+        assert len(out_wd2.pending_questions) == 1
+        pq = out_wd2.pending_questions[0]
+        assert pq.label == "Security Clearance"
+        assert set(pq.options) >= {"Secret", "Top Secret"}
+        assert pq.suggested_answer == ""  # anti-loop reset since user's invalid option wasn't in live options
+        await browser.close()

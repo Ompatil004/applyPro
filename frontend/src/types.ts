@@ -218,6 +218,7 @@ export interface JobRecord {
   submitted_url?: string;
   pause_reason: string;
   pending_questions: PendingQuestion[];
+  saved_answers?: Record<string, string>;
   filled_summary: Record<string, string>;
   logs: JobLogEntry[];
   error_message: string;

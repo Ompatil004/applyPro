@@ -9,7 +9,7 @@ from typing import Any, Optional
 from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
 
 from backend.automation.base import FieldResolver, dismiss_cookie_banners, extract_job_details, find_first_visible, save_screenshot, try_click_apply_button
-from backend.automation.detector import detect_captcha_or_block, detect_login_wall, detect_platform
+from backend.automation.detector import detect_auth_mode, detect_captcha_or_block, detect_login_wall, detect_platform
 from backend.automation.generic_ats import run_generic_ats_flow
 from backend.automation.workday import AutomationOutcome, _wait_for_workday_ready, run_workday_flow
 from backend.config import BROWSER_PROFILE_DIR, RESUMES_DIR, TAILORED_DIR, is_cloud_mode
@@ -178,8 +178,21 @@ class AutomationManager:
             except Exception as exc:
                 job = self.db.get_job(job_id)
                 if job:
+                    err_shot = ""
+                    try:
+                        paused_pg = self._paused_pages.get(job_id)
+                        if paused_pg and not paused_pg.is_closed():
+                            err_shot = await save_screenshot(paused_pg, job_id, "error", full_page=True, db=self.db)
+                        elif self._context and self._context.pages:
+                            last_pg = self._context.pages[-1]
+                            if not last_pg.is_closed():
+                                err_shot = await save_screenshot(last_pg, job_id, "error", full_page=True, db=self.db)
+                    except Exception:
+                        pass
                     job.status = JobStatus.FAILED
                     job.error_message = str(exc)
+                    if err_shot:
+                        job.screenshot_path = err_shot
                     job.logs.append(JobLogEntry(level="error", message=f"Unexpected runner error: {exc}"))
                     self._emit_job(job)
             finally:
@@ -464,11 +477,12 @@ class AutomationManager:
             job.logs.append(JobLogEntry(level="info", message=f"Running {job.platform} application form filler..."))
             self._emit_job(job)
 
+            merged_answers = {**(job.saved_answers or {}), **(user_answers or {})}
             resolver = FieldResolver(
                 profile=profile,
                 db=self.db,
                 llm=llm,
-                user_answers=user_answers,
+                user_answers=merged_answers,
                 job_title=job.title,
                 company=job.company,
                 job_description=job.job_description,
@@ -476,24 +490,36 @@ class AutomationManager:
 
             assert page is not None
             if not is_resumed_page and job.platform != "Workday":
-                await dismiss_cookie_banners(page)
-                pages_before = len(context.pages)
-                await try_click_apply_button(page, log)
-                await page.wait_for_timeout(1200)
-                if len(context.pages) > pages_before:
-                    newest = context.pages[-1]
-                    if not newest.is_closed() and newest.url and newest.url != "about:blank":
-                        page = newest
-                        try:
-                            await page.wait_for_load_state("domcontentloaded", timeout=15000)
-                        except Exception:
-                            pass
-                new_platform = detect_platform(page.url, "")
-                if new_platform != job.platform and new_platform != "Career Portal":
-                    job = self.db.get_job(job_id) or job
-                    job.platform = new_platform
-                    job.logs.append(JobLogEntry(level="info", message=f"Application redirected to {new_platform}."))
-                    self._emit_job(job)
+                for nav_attempt in range(2):
+                    try:
+                        await dismiss_cookie_banners(page)
+                        pages_before = len(context.pages)
+                        await try_click_apply_button(page, log)
+                        await page.wait_for_timeout(1200)
+                        if len(context.pages) > pages_before:
+                            newest = context.pages[-1]
+                            if not newest.is_closed() and newest.url and newest.url != "about:blank":
+                                page = newest
+                                try:
+                                    await page.wait_for_load_state("domcontentloaded", timeout=15000)
+                                except Exception:
+                                    pass
+                        new_platform = detect_platform(page.url, "")
+                        if new_platform != job.platform and new_platform != "Career Portal":
+                            job = self.db.get_job(job_id) or job
+                            job.platform = new_platform
+                            job.logs.append(JobLogEntry(level="info", message=f"Application redirected to {new_platform}."))
+                            self._emit_job(job)
+                        break
+                    except Exception as exc:
+                        if nav_attempt == 0 and "execution context" in str(exc).lower():
+                            await page.wait_for_timeout(1200)
+                            try:
+                                await page.wait_for_load_state("domcontentloaded", timeout=8000)
+                            except Exception:
+                                pass
+                            continue
+                        raise
 
             if job.platform == "Workday":
                 outcome: AutomationOutcome = await run_workday_flow(
@@ -574,13 +600,29 @@ class AutomationManager:
     async def get_paused_browser_status(self, job_id: str) -> dict[str, Any]:
         page = self._paused_pages.get(job_id)
         if not page or page.is_closed():
-            return {"has_live_session": False, "current_url": "", "title": "", "is_login_wall": False}
+            return {
+                "has_live_session": False,
+                "current_url": "",
+                "title": "",
+                "is_login_wall": False,
+                "auth_mode": "none",
+                "has_captcha": False,
+            }
         try:
             title = await page.title()
         except Exception:
             title = ""
-        is_login = bool(await detect_login_wall(page))
-        return {"has_live_session": True, "current_url": page.url, "title": title, "is_login_wall": is_login}
+        auth_mode = await detect_auth_mode(page)
+        is_login = auth_mode in ("login", "register") or bool(await detect_login_wall(page))
+        has_captcha = bool(await detect_captcha_or_block(page))
+        return {
+            "has_live_session": True,
+            "current_url": page.url,
+            "title": title,
+            "is_login_wall": is_login,
+            "auth_mode": auth_mode,
+            "has_captcha": has_captcha,
+        }
 
     async def capture_paused_screenshot(self, job_id: str) -> Optional[bytes]:
         page = self._paused_pages.get(job_id)
@@ -665,21 +707,49 @@ class AutomationManager:
         if create_account:
             ca_link = await find_first_visible(
                 page,
-                '[data-automation-id="createAccountLink"], button:has-text("Create Account"), a:has-text("Create Account")',
+                '[data-automation-id="createAccountLink"], button:has-text("Create Account"), a:has-text("Create Account"), '
+                'a:has-text("Register"), button:has-text("Register"), a:has-text("Sign Up")',
             )
             if ca_link is not None:
                 try:
                     await ca_link.click()
-                    await page.wait_for_timeout(900)
+                    await page.wait_for_timeout(1000)
                 except Exception:
                     pass
+
+        detected_mode = await detect_auth_mode(page)
+        effective_create = create_account or detected_mode == "register"
+
+        # If portal shows registration fields alongside password (e.g. Avature /Register, Workday Create Account),
+        # auto-populate First Name / Last Name / Phone from Master Profile cleanly before credentials.
+        if effective_create:
+            p = self.db.get_profile().personal
+            profile_fill_map = [
+                ('input[name*="first" i], input[id*="first" i]', p.first_name),
+                ('input[name*="last" i], input[id*="last" i]', p.last_name),
+                ('input[name*="phone" i], input[type="tel"]', p.phone),
+            ]
+            for sel, pval in profile_fill_map:
+                if not pval:
+                    continue
+                ploc = await find_first_visible(page, sel)
+                if ploc is not None:
+                    try:
+                        if not (await ploc.input_value()).strip():
+                            await ploc.fill(pval)
+                    except Exception:
+                        pass
 
         email_selectors = [
             'input[data-automation-id="email"]:not([data-automation-id="beecatcher"])',
             'input[type="email"]:not([data-automation-id="beecatcher"])',
+            'input#username:not([data-automation-id="beecatcher"])',
             'input[name*="email" i]:not([data-automation-id="beecatcher"])',
             'input[autocomplete="email"]:not([data-automation-id="beecatcher"])',
             'input[autocomplete="username"]:not([data-automation-id="beecatcher"])',
+            'input[name*="user" i]:not([data-automation-id="beecatcher"])',
+            'input[placeholder*="email" i]:not([data-automation-id="beecatcher"])',
+            'input[placeholder*="username" i]:not([data-automation-id="beecatcher"])',
         ]
         email_loc = None
         for sel in email_selectors:
@@ -692,7 +762,7 @@ class AutomationManager:
                 "ok": False,
                 "signed_in": False,
                 "verification_needed": False,
-                "error_message": "Could not find an email input box on the current page. Check Live Browser below.",
+                "error_message": "Could not find an email or username input box on the current page. Check Live Browser below.",
                 "current_url": page.url,
                 "screenshot_path": shot,
             }
@@ -712,7 +782,7 @@ class AutomationManager:
                     await cand.fill(password)
                     await cand.dispatch_event("change")
                     filled_pw += 1
-                    if not create_account:
+                    if not effective_create:
                         break
             except Exception:
                 continue
@@ -728,35 +798,55 @@ class AutomationManager:
                 "screenshot_path": shot,
             }
 
-        if create_account:
-            verify_loc = await find_first_visible(page, 'input[data-automation-id="verifyPassword"]')
+        if effective_create:
+            verify_loc = await find_first_visible(
+                page,
+                'input[data-automation-id="verifyPassword"], input[name*="confirm" i][type="password"], input[id*="confirm" i][type="password"]',
+            )
             if verify_loc is not None:
                 try:
                     await verify_loc.click()
                     await verify_loc.fill(password)
                 except Exception:
                     pass
-            cb_loc = await find_first_visible(page, 'input[data-automation-id="createAccountCheckbox"]')
-            if cb_loc is not None:
+            # Check Workday create-account / terms / privacy checkboxes cleanly
+            cb_locs = page.locator('[data-automation-id="createAccountCheckbox"], input[type="checkbox"]')
+            cb_count = await cb_locs.count()
+            for idx in range(min(cb_count, 5)):
+                cb_loc = cb_locs.nth(idx)
                 try:
-                    if not await cb_loc.is_checked():
-                        await cb_loc.check(force=True)
+                    if await cb_loc.is_visible(timeout=200) and not await cb_loc.is_checked():
+                        cb_txt = await cb_loc.evaluate(
+                            "(el) => ((el.closest('label, div, form')?.innerText) || '').toLowerCase()"
+                        )
+                        if any(tok in cb_txt for tok in ("agree", "consent", "terms", "privacy", "create", "accept", "acknowledge")):
+                            await cb_loc.check(force=True)
                 except Exception:
-                    pass
+                    continue
 
         submit_selectors = (
             [
                 '[data-automation-id="createAccountSubmitButton"]',
                 'button:has-text("Create Account"):not([data-automation-id="createAccountLink"]):not([data-automation-id="utilityButtonSignIn"])',
+                'button:has-text("Register")',
+                'button:has-text("Sign Up")',
+                'button:has-text("Sign up")',
+                'button:has-text("Create")',
                 '[data-automation-id="signInContent"] button[type="submit"]',
+                'form button[type="submit"]',
+                'input[type="submit"]',
             ]
-            if create_account
+            if effective_create
             else [
                 '[data-automation-id="signInSubmitButton"]',
                 '[data-automation-id="signInContent"] button[type="submit"]',
-                'form button[type="submit"]',
-                'button:has-text("Sign In"):not([data-automation-id="utilityButtonSignIn"])',
+                'button#login',
+                'button:has-text("Log in")',
                 'button:has-text("Log In")',
+                'button:has-text("Sign In"):not([data-automation-id="utilityButtonSignIn"])',
+                'button:has-text("Sign in"):not([data-automation-id="utilityButtonSignIn"])',
+                'form button[type="submit"]',
+                'input[type="submit"]',
             ]
         )
         submit_loc = None
@@ -776,27 +866,34 @@ class AutomationManager:
         else:
             await page.keyboard.press("Enter")
 
-        # Wait for login transition, error, CAPTCHA, or email verification screen
-        for _ in range(5):
+        # Wait for login/registration transition, error, CAPTCHA, or email verification screen
+        for _ in range(6):
             await page.wait_for_timeout(700)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=3000)
+            except Exception:
+                pass
             if not await detect_login_wall(page):
                 break
 
         captcha_msg = await detect_captcha_or_block(page)
         login_still = await detect_login_wall(page)
-        err_and_verify = await page.evaluate(
-            """() => {
-                const isVis = (el) => {
-                    const s = window.getComputedStyle(el);
-                    return s.display !== 'none' && s.visibility !== 'hidden' && (el.offsetWidth > 0 || el.offsetHeight > 0);
-                };
-                const errNodes = Array.from(document.querySelectorAll('[data-automation-id="errorMessage"], [role="alert"], .error-message, [data-automation-id="formValidationError"]'));
-                const errs = errNodes.filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
-                const txt = (document.body?.innerText || '').toLowerCase();
-                const verify = txt.includes('verification code') || txt.includes('verify your account') || txt.includes('check your email') || txt.includes('verify your email');
-                return { err: errs[0] || '', verify };
-            }"""
-        )
+        try:
+            err_and_verify = await page.evaluate(
+                """() => {
+                    const isVis = (el) => {
+                        const s = window.getComputedStyle(el);
+                        return s.display !== 'none' && s.visibility !== 'hidden' && (el.offsetWidth > 0 || el.offsetHeight > 0);
+                    };
+                    const errNodes = Array.from(document.querySelectorAll('[data-automation-id="errorMessage"], [role="alert"], .error-message, [data-automation-id="formValidationError"], #liveLoginErrorsContainer'));
+                    const errs = errNodes.filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
+                    const txt = (document.body?.innerText || '').toLowerCase();
+                    const verify = txt.includes('verification code') || txt.includes('verify your account') || txt.includes('check your email') || txt.includes('verify your email');
+                    return { err: errs[0] || '', verify };
+                }"""
+            )
+        except Exception:
+            err_and_verify = {"err": "", "verify": False}
         shot = await save_screenshot(page, job_id, "signin_attempt", db=self.db)
         job = self.db.get_job(job_id)
         if job and shot:

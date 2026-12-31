@@ -162,7 +162,14 @@ export const api = {
     request<{ deleted: boolean }>(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   getPausedBrowserStatus: (id: string) =>
-    request<{ has_live_session: boolean; current_url: string; title: string; is_login_wall?: boolean }>(
+    request<{
+      has_live_session: boolean;
+      current_url: string;
+      title: string;
+      is_login_wall?: boolean;
+      auth_mode?: "login" | "register" | "email_verify" | "none";
+      has_captcha?: boolean;
+    }>(
       `/api/jobs/${encodeURIComponent(id)}/browser/status`
     ),
   signInPausedBrowser: (

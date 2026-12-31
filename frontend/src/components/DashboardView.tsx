@@ -67,7 +67,11 @@ export function DashboardView({
   const [remoteTick, setRemoteTick] = useState(0);
   const [remoteTypeText, setRemoteTypeText] = useState("");
   const [remoteBusy, setRemoteBusy] = useState(false);
+  const [remoteAutoRefresh, setRemoteAutoRefresh] = useState(false);
+  const [tapMarker, setTapMarker] = useState<{ x: number; y: number } | null>(null);
   const [browserIsLogin, setBrowserIsLogin] = useState(false);
+  const [browserAuthMode, setBrowserAuthMode] = useState<"login" | "register" | "email_verify" | "none">("none");
+  const [browserHasCaptcha, setBrowserHasCaptcha] = useState(false);
   const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [loginCreateAccount, setLoginCreateAccount] = useState(false);
@@ -134,8 +138,18 @@ export function DashboardView({
         .then((st) => {
           setRemoteHasSession(st.has_live_session);
           setRemoteUrl(st.current_url);
-          setBrowserIsLogin(Boolean(st.is_login_wall));
-          if (st.has_live_session && selectedJob.pending_questions.length === 0) {
+          const mode = st.auth_mode ?? "none";
+          setBrowserAuthMode(mode);
+          setBrowserIsLogin(Boolean(st.is_login_wall || mode === "login" || mode === "register"));
+          if (mode === "register") {
+            setLoginCreateAccount(true);
+          }
+          const hasCap =
+            Boolean(st.has_captcha) ||
+            /captcha|human|robot|verification|security check/i.test(selectedJob.pause_reason);
+          setBrowserHasCaptcha(hasCap);
+          setRemoteAutoRefresh(hasCap);
+          if (st.has_live_session && (hasCap || selectedJob.pending_questions.length === 0)) {
             setRemoteOpen(true);
             setRemoteTick((t) => t + 1);
           }
@@ -143,13 +157,29 @@ export function DashboardView({
         .catch(() => {
           setRemoteHasSession(false);
           setBrowserIsLogin(false);
+          setBrowserAuthMode("none");
+          setBrowserHasCaptcha(false);
+          setRemoteAutoRefresh(false);
         });
     } else {
       setRemoteHasSession(false);
       setBrowserIsLogin(false);
+      setBrowserAuthMode("none");
+      setBrowserHasCaptcha(false);
+      setRemoteAutoRefresh(false);
       setRemoteOpen(false);
     }
   }, [selectedJob?.id, selectedJob?.updated_at, selectedJob?.status]);
+
+  useEffect(() => {
+    if (!remoteOpen || !remoteHasSession || !remoteAutoRefresh || !selectedJob || !ACTION_STATUSES.has(selectedJob.status)) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setRemoteTick((t) => t + 1);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [remoteOpen, remoteHasSession, remoteAutoRefresh, selectedJob?.id, selectedJob?.status]);
 
   async function handleQuickSignIn() {
     if (!selectedJob || loginBusy) return;
@@ -200,6 +230,7 @@ export function DashboardView({
   }
 
   const actionJobs = useMemo(() => jobs.filter((j) => ACTION_STATUSES.has(j.status)), [jobs]);
+  const failedJobs = useMemo(() => jobs.filter((j) => j.status === "FAILED"), [jobs]);
   const profileIncomplete = !profile?.personal.email || !profile?.personal.first_name;
 
   async function handleSubmitLinks(e: React.FormEvent) {
@@ -264,6 +295,13 @@ export function DashboardView({
 
   async function handleDelete(id: string) {
     await api.deleteJob(id);
+    await onRefreshJobs();
+  }
+
+  async function handleRetryAllFailed() {
+    for (const j of failedJobs) {
+      await api.rerunJob(j.id);
+    }
     await onRefreshJobs();
   }
 
@@ -366,11 +404,22 @@ export function DashboardView({
       <div className={`split-layout ${mobileShowDetail && selectedJob ? "mobile-detail-active" : "mobile-list-active"}`}>
         {/* Left List */}
         <div className="card split-list-pane" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <strong style={{ fontSize: "0.95rem" }}>Applications ({filteredJobs.length})</strong>
-            <button className="btn btn-secondary btn-sm" onClick={() => void onRefreshJobs()} title="Refresh">
-              <RefreshCw size={14} />
-            </button>
+            <div style={{ display: "flex", gap: 6 }}>
+              {failedJobs.length > 0 && (
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void handleRetryAllFailed()}
+                  title="Re-run all failed jobs"
+                >
+                  <RefreshCw size={13} /> Retry Failed ({failedJobs.length})
+                </button>
+              )}
+              <button className="btn btn-secondary btn-sm" onClick={() => void onRefreshJobs()} title="Refresh">
+                <RefreshCw size={14} />
+              </button>
+            </div>
           </div>
 
           <div className="tabs">
@@ -532,7 +581,7 @@ export function DashboardView({
                     </div>
                   </div>
 
-                  {remoteHasSession && (browserIsLogin || /sign[- ]?in|login|account/i.test(selectedJob.pause_reason)) && (
+                  {remoteHasSession && (browserIsLogin || /sign[- ]?in|login|register|account/i.test(selectedJob.pause_reason)) && (
                     <div
                       style={{
                         background: "white",
@@ -546,10 +595,14 @@ export function DashboardView({
                     >
                       <div>
                         <strong style={{ fontSize: "0.92rem", color: "#312e81" }}>
-                          Quick Portal Sign-In (Recommended)
+                          {browserAuthMode === "register"
+                            ? "Quick Portal Account Creation (Recommended)"
+                            : "Quick Portal Sign-In (Recommended)"}
                         </strong>
                         <div style={{ fontSize: "0.8rem", color: "var(--text-muted)", marginTop: 2 }}>
-                          Enter your portal credentials below — AutoApply clicks Email Sign-In, fills the fields, and resumes automatically. Your password is used once in memory and never saved.
+                          {browserAuthMode === "register"
+                            ? "This portal asks you to register before applying. Enter your email & desired password — AutoApply fills your profile details, passwords, and continues automatically."
+                            : "Enter your portal credentials below — AutoApply fills the email/username and password directly and resumes automatically (never saved)."}
                         </div>
                       </div>
 
@@ -684,7 +737,7 @@ export function DashboardView({
                           setRemoteTick((t) => t + 1);
                         }}
                       >
-                        <Monitor size={16} /> {remoteOpen ? "Hide Remote Browser" : "Remote Browser View"}
+                        <Monitor size={16} /> {remoteOpen ? "Hide Live Browser" : "Live Browser View"}
                       </button>
                     )}
                   </div>
@@ -701,11 +754,16 @@ export function DashboardView({
                         gap: 10,
                       }}
                     >
+                      {browserHasCaptcha && (
+                        <div className="alert alert-info" style={{ padding: "8px 10px", fontSize: "0.82rem" }}>
+                          Tap directly on the CAPTCHA / verification challenge below right from your phone or laptop, wait for it to verify, then tap <strong>Resume Automation</strong>.
+                        </div>
+                      )}
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <span style={{ fontSize: "0.8rem", color: "var(--text-muted)", wordBreak: "break-all" }}>
-                          <strong>Live Browser:</strong> {remoteUrl || selectedJob.url} — tap/click anywhere on the screen below to interact
+                        <span style={{ fontSize: "0.78rem", color: "var(--text-muted)", wordBreak: "break-all" }}>
+                          <strong>Live Browser:</strong> {remoteUrl || selectedJob.url} — tap screen below to click
                         </span>
-                        <div style={{ display: "flex", gap: 6 }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
@@ -714,6 +772,14 @@ export function DashboardView({
                           >
                             <RefreshCw size={13} /> Refresh
                           </button>
+                          <label className="toggle-row" style={{ fontSize: "0.78rem", padding: "0 6px" }}>
+                            <input
+                              type="checkbox"
+                              checked={remoteAutoRefresh}
+                              onChange={(e) => setRemoteAutoRefresh(e.target.checked)}
+                            />
+                            <span>Live 2s</span>
+                          </label>
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
@@ -734,6 +800,22 @@ export function DashboardView({
                             type="button"
                             className="btn btn-secondary btn-sm"
                             disabled={remoteBusy}
+                            onClick={() => void handleRemoteAction({ action: "key", key: "Tab" })}
+                          >
+                            Tab
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={remoteBusy}
+                            onClick={() => void handleRemoteAction({ action: "key", key: "Backspace" })}
+                          >
+                            Backspace
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={remoteBusy}
                             onClick={() => void handleRemoteAction({ action: "key", key: "Enter" })}
                           >
                             <CornerDownLeft size={13} /> Enter
@@ -741,23 +823,47 @@ export function DashboardView({
                         </div>
                       </div>
 
-                      <img
-                        src={`/api/jobs/${encodeURIComponent(selectedJob.id)}/browser/live.png?t=${remoteTick}`}
-                        alt="Live paused browser"
-                        style={{
-                          width: "100%",
-                          borderRadius: 8,
-                          border: "1px solid var(--border)",
-                          cursor: remoteBusy ? "wait" : "crosshair",
-                        }}
-                        onClick={(e) => {
-                          if (remoteBusy) return;
-                          const rect = e.currentTarget.getBoundingClientRect();
-                          const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                          const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-                          void handleRemoteAction({ action: "click", x, y });
-                        }}
-                      />
+                      <div style={{ position: "relative", width: "100%" }}>
+                        <img
+                          src={`/api/jobs/${encodeURIComponent(selectedJob.id)}/browser/live.png?t=${remoteTick}`}
+                          alt="Live paused browser"
+                          style={{
+                            width: "100%",
+                            display: "block",
+                            borderRadius: 8,
+                            border: "1px solid var(--border)",
+                            cursor: remoteBusy ? "wait" : "crosshair",
+                            touchAction: "manipulation",
+                            userSelect: "none",
+                          }}
+                          onClick={(e) => {
+                            if (remoteBusy) return;
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                            const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+                            setTapMarker({ x, y });
+                            window.setTimeout(() => setTapMarker(null), 900);
+                            void handleRemoteAction({ action: "click", x, y });
+                          }}
+                        />
+                        {tapMarker && (
+                          <div
+                            style={{
+                              position: "absolute",
+                              left: `${tapMarker.x * 100}%`,
+                              top: `${tapMarker.y * 100}%`,
+                              width: 18,
+                              height: 18,
+                              marginLeft: -9,
+                              marginTop: -9,
+                              borderRadius: "50%",
+                              border: "2px solid #4f46e5",
+                              background: "rgba(99, 102, 241, 0.25)",
+                              pointerEvents: "none",
+                            }}
+                          />
+                        )}
+                      </div>
 
                       <div style={{ display: "flex", gap: 8 }}>
                         <input
@@ -765,6 +871,14 @@ export function DashboardView({
                           placeholder="Type into focused field (email, password, answer)..."
                           value={remoteTypeText}
                           onChange={(e) => setRemoteTypeText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !remoteBusy && remoteTypeText) {
+                              e.preventDefault();
+                              const txt = remoteTypeText;
+                              setRemoteTypeText("");
+                              void handleRemoteAction({ action: "type", text: txt });
+                            }
+                          }}
                         />
                         <button
                           type="button"
@@ -776,7 +890,7 @@ export function DashboardView({
                             await handleRemoteAction({ action: "type", text: txt });
                           }}
                         >
-                          Send Text
+                          Send
                         </button>
                       </div>
                     </div>

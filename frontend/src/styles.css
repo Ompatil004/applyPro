@@ -30,6 +30,7 @@ body {
   background: var(--bg);
   color: var(--text);
   line-height: 1.5;
+  overflow-x: hidden;
 }
 
 button,
@@ -595,6 +596,8 @@ select {
   }
   .main-content {
     padding: 14px;
+    min-width: 0;
+    overflow-x: hidden;
   }
   .page-header {
     flex-direction: column;

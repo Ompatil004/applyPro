@@ -20,6 +20,7 @@ from backend.automation.workday import (
     _fill_control,
     _scan_form_fields,
     _upload_resume_if_present,
+    build_fill_failure_question,
     verify_submission_outcome,
 )
 from backend.models import JobStatus, MasterProfile, PendingQuestion
@@ -75,6 +76,8 @@ async def _try_trigger_resume_method_button(
         'button#methodButton--file',
         'a:has-text("With resume")',
         'button:has-text("With resume")',
+        'button:has-text("Upload Resume")',
+        'a:has-text("Upload Resume")',
     ]
     for sel in selectors:
         loc = await find_first_visible(page, sel)
@@ -109,6 +112,22 @@ async def _try_trigger_resume_method_button(
     return False
 
 
+async def _find_generic_action_with_retry(page: Page) -> tuple[Optional[str], Optional[Any]]:
+    for attempt in range(2):
+        try:
+            return await _find_generic_action_button(page)
+        except Exception as exc:
+            if attempt == 0 and "execution context" in str(exc).lower():
+                await page.wait_for_timeout(1000)
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=8000)
+                except Exception:
+                    pass
+                continue
+            raise
+    return None, None
+
+
 async def run_generic_ats_flow(
     page: Page,
     job_id: str,
@@ -121,7 +140,18 @@ async def run_generic_ats_flow(
 ) -> AutomationOutcome:
     filled_summary: dict[str, str] = {}
 
-    await try_click_apply_button(page, log_fn)
+    try:
+        await try_click_apply_button(page, log_fn)
+    except Exception as exc:
+        if "execution context" in str(exc).lower():
+            await page.wait_for_timeout(1200)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=8000)
+            except Exception:
+                pass
+            await try_click_apply_button(page, log_fn)
+        else:
+            raise
     resume_method_clicked = False
 
     for step in range(1, 9):
@@ -201,10 +231,10 @@ async def run_generic_ats_flow(
                 fields = await _scan_form_fields(page)
 
         if not fields and step == 1:
-            shot = await save_screenshot(page, job_id, "no_form_found", db=resolver.db)
+            shot = await save_screenshot(page, job_id, "no_form_found", full_page=True, db=resolver.db)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
-                pause_reason="Could not detect fillable application inputs on this page. Navigate to the form in the browser window and click Resume.",
+                pause_reason="Could not detect fillable application inputs on this page. Open Live Browser below to navigate to the form, then tap Resume Automation.",
                 filled_summary=filled_summary,
                 screenshot_path=shot,
             )
@@ -218,19 +248,13 @@ async def run_generic_ats_flow(
             for f in fields_to_resolve:
                 fid = f["field_id"]
                 if fid in resolved_map and resolved_map[fid].confidence >= confidence_threshold:
-                    ok = await _fill_control(page, f, resolved_map[fid].value, log_fn)
+                    ok = await _fill_control(page, f, resolved_map[fid].value, log_fn, country_hint=profile.personal.country)
                     if ok:
                         filled_summary[f["label"]] = resolved_map[fid].value
                     elif f.get("required", True):
                         fill_failures.append(
-                            PendingQuestion(
-                                field_id=fid,
-                                label=f["label"],
-                                field_type=f.get("field_type", "text"),
-                                required=True,
-                                options=f.get("options") or [],
-                                suggested_answer=resolved_map[fid].value,
-                                confidence=resolved_map[fid].confidence,
+                            build_fill_failure_question(
+                                f, fid, resolved_map[fid].value, resolved_map[fid].confidence, resolver
                             )
                         )
 
@@ -238,6 +262,8 @@ async def run_generic_ats_flow(
             if all_pending:
                 shot = await save_screenshot(page, job_id, f"step{step}_questions", full_page=True, db=resolver.db)
                 reason = f"{len(all_pending)} required question(s) need your input before continuing."
+                if fill_failures and not pending:
+                    reason = f"Could not auto-select '{fill_failures[0].label}'. Pick an option below or tap Live Browser."
                 log_fn("warning", reason)
                 return AutomationOutcome(
                     status=JobStatus.WAITING_USER,
@@ -247,7 +273,7 @@ async def run_generic_ats_flow(
                     screenshot_path=shot,
                 )
 
-        btn_kind, btn_loc = await _find_generic_action_button(page)
+        btn_kind, btn_loc = await _find_generic_action_with_retry(page)
         if btn_loc is None:
             shot = await save_screenshot(page, job_id, f"step{step}_no_submit", db=resolver.db)
             return AutomationOutcome(

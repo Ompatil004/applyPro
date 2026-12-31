@@ -273,6 +273,7 @@ class JobRecord(BaseModel):
     submitted_url: str = ""
     pause_reason: str = ""
     pending_questions: list[PendingQuestion] = Field(default_factory=list)
+    saved_answers: dict[str, str] = Field(default_factory=dict)
     filled_summary: dict[str, str] = Field(default_factory=dict)
     logs: list[JobLogEntry] = Field(default_factory=list)
     error_message: str = ""

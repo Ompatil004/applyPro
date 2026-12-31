@@ -15,7 +15,60 @@ from backend.automation.base import (
     try_click_apply_button,
 )
 from backend.automation.detector import detect_captcha_or_block, detect_login_wall, has_blocking_interstitial
+from backend.database import normalize_question
 from backend.models import JobStatus, MasterProfile, PendingQuestion
+
+
+def build_fill_failure_question(
+    field_meta: dict[str, Any],
+    fid: str,
+    suggested_value: str,
+    confidence: float,
+    resolver: FieldResolver,
+) -> PendingQuestion:
+    """Create a PendingQuestion with captured live portal options and anti-loop reset."""
+    options = [str(o).strip() for o in (field_meta.get("_live_options") or field_meta.get("options") or []) if str(o).strip()]
+    label = str(field_meta.get("label") or "")
+    norm_lbl = normalize_question(label)
+    user_tried = fid in resolver.user_answers or any(
+        normalize_question(k) == norm_lbl and str(v).strip() for k, v in resolver.user_answers.items()
+    )
+    next_suggestion = suggested_value
+    if user_tried and options and suggested_value not in options:
+        next_suggestion = ""
+    return PendingQuestion(
+        field_id=fid,
+        label=label,
+        field_type=field_meta.get("field_type", "text"),
+        required=True,
+        options=options[:30],
+        suggested_answer=next_suggestion,
+        confidence=confidence,
+    )
+
+
+def _parse_month_year(raw: str) -> tuple[str, str]:
+    """Parse common date strings like 'Dec 2024', '2024-12', '12/2024', or '2026' into (MM, YYYY)."""
+    txt = (raw or "").strip()
+    if not txt:
+        return "", ""
+    year_m = re.search(r"(19\d{2}|20\d{2})", txt)
+    year = year_m.group(1) if year_m else ""
+    num_m = re.search(r"\b(0?[1-9]|1[0-2])\s*[/\-]\s*(?:19|20)\d{2}\b|\b(?:19|20)\d{2}\s*[/\-]\s*(0?[1-9]|1[0-2])\b", txt)
+    if num_m:
+        mm = (num_m.group(1) or num_m.group(2) or "").zfill(2)
+        return mm, year
+    months = {
+        "jan": "01", "feb": "02", "mar": "03", "apr": "04", "may": "05", "jun": "06",
+        "jul": "07", "aug": "08", "sep": "09", "oct": "10", "nov": "11", "dec": "12",
+    }
+    low = txt.lower()
+    for name, num in months.items():
+        if re.search(rf"\b{name}[a-z]*\b", low):
+            return num, year
+    if year:
+        return "06", year
+    return "", ""
 
 
 @dataclass
@@ -346,9 +399,14 @@ async def _fill_control(
                 candidates.append((i, r_text.strip()))
 
             matched_idx: Optional[int] = None
-            for i, txt in candidates:
-                if txt.lower() == target_low:
-                    matched_idx = i
+            candidate_texts = [txt for _, txt in candidates if txt]
+            fuzzy_target = FieldResolver._match_option(value, candidate_texts) if candidate_texts else value
+            for target_cand in (value.strip().lower(), fuzzy_target.strip().lower()):
+                for i, txt in candidates:
+                    if txt.lower() == target_cand:
+                        matched_idx = i
+                        break
+                if matched_idx is not None:
                     break
             if matched_idx is None:
                 for i, txt in candidates:
@@ -366,6 +424,8 @@ async def _fill_control(
                 else:
                     await r.click()
                 return True
+            if candidate_texts:
+                field_meta["_live_options"] = candidate_texts[:25]
             return False
 
         loc = await find_first_visible(page, f'[data-autoapply-id="{fid}"]')
@@ -453,20 +513,28 @@ async def _fill_control(
             options = await loc.evaluate(
                 "(el) => Array.from(el.options).map(o => ({ value: o.value, text: (o.text || '').trim() }))"
             )
+            valid_texts = [
+                opt["text"] for opt in options
+                if opt["text"] and not re.match(r"^(?:select|choose|--)", opt["text"], re.I)
+            ]
+            matched_text = FieldResolver._match_option(value, valid_texts) if valid_texts else value
             target_low = value.strip().lower()
+            matched_low = matched_text.strip().lower()
             best_val = None
             for opt in options:
-                if opt["text"].lower() == target_low or opt["value"].lower() == target_low:
+                if opt["text"].lower() in (matched_low, target_low) or opt["value"].lower() == target_low:
                     best_val = opt["value"]
                     break
             if best_val is None:
                 for opt in options:
-                    if target_low in opt["text"].lower() or opt["text"].lower() in target_low:
+                    if opt["text"] and (target_low in opt["text"].lower() or opt["text"].lower() in target_low):
                         best_val = opt["value"]
                         break
             if best_val is not None:
                 await loc.select_option(best_val)
                 return True
+            if valid_texts:
+                field_meta["_live_options"] = valid_texts[:25]
             return False
 
         if ftype == "selectinput":
@@ -715,6 +783,7 @@ async def _fill_control(
             if _pills_match(await _get_pill_texts(), match_queries):
                 return True
             if last_preview:
+                field_meta["_live_options"] = last_preview[:25]
                 log_fn("warning", f"Could not auto-select '{label}' ('{value}'); visible options seen: {', '.join(last_preview[:6])}")
             await page.keyboard.press("Escape")
             return False
@@ -731,15 +800,24 @@ async def _fill_control(
             await page.wait_for_timeout(450)
             listbox_opts = page.locator('[role="listbox"] [role="option"], [data-automation-id="promptOption"]')
             cnt = await listbox_opts.count()
-            target_low = value.strip().lower()
+            opt_items: list[tuple[int, str]] = []
             for i in range(cnt):
-                opt_loc = listbox_opts.nth(i)
-                txt = (await opt_loc.inner_text()).strip()
-                if txt.lower() == target_low or target_low in txt.lower():
+                txt = (await listbox_opts.nth(i).inner_text()).strip()
+                if txt and not re.match(r"^(?:select one|searching\.\.\.|loading)$", txt, re.I):
+                    opt_items.append((i, txt))
+            opt_texts = [t for _, t in opt_items]
+            matched_opt = FieldResolver._match_option(value, opt_texts) if opt_texts else value
+            target_low = value.strip().lower()
+            matched_low = matched_opt.strip().lower()
+            for i, txt in opt_items:
+                if txt.lower() in (matched_low, target_low) or target_low in txt.lower():
+                    opt_loc = listbox_opts.nth(i)
                     await opt_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
                     await opt_loc.click(force=True)
                     await page.wait_for_timeout(250)
                     return True
+            if opt_texts:
+                field_meta["_live_options"] = opt_texts[:25]
             await page.keyboard.press("Escape")
             return False
 
@@ -796,6 +874,39 @@ async def _fill_workday_experience_and_education(
     if "experience" not in heading:
         return
 
+    async def _fill_section_dates(section_sel: str, start_raw: str, end_raw: str, current: bool = False) -> None:
+        sec = page.locator(section_sel).first
+        if not await sec.is_visible(timeout=300):
+            return
+        if current:
+            cur_cb = sec.locator('[data-automation-id="currentlyWorkHere"], input[type="checkbox"]').first
+            try:
+                if await cur_cb.is_visible(timeout=200) and not await cur_cb.is_checked():
+                    await cur_cb.check(force=True)
+            except Exception:
+                pass
+        s_mm, s_yy = _parse_month_year(start_raw)
+        e_mm, e_yy = ("", "") if current else _parse_month_year(end_raw)
+        months = sec.locator('[data-automation-id="dateSectionMonth-input"]')
+        years = sec.locator('[data-automation-id="dateSectionYear-input"]')
+        for idx, (mm, yy) in enumerate([(s_mm, s_yy), (e_mm, e_yy)]):
+            if mm and await months.count() > idx:
+                m_loc = months.nth(idx)
+                try:
+                    if await m_loc.is_visible(timeout=200) and not (await m_loc.input_value()).strip():
+                        await m_loc.click(force=True)
+                        await m_loc.fill(mm)
+                except Exception:
+                    pass
+            if yy and await years.count() > idx:
+                y_loc = years.nth(idx)
+                try:
+                    if await y_loc.is_visible(timeout=200) and not (await y_loc.input_value()).strip():
+                        await y_loc.click(force=True)
+                        await y_loc.fill(yy)
+                except Exception:
+                    pass
+
     # If Work Experience section has an Add button and no jobTitle input yet, click Add once
     if profile.experience:
         exp = profile.experience[0]
@@ -819,6 +930,7 @@ async def _fill_workday_experience_and_education(
                         await field_loc.fill(val)
                 except Exception:
                     pass
+        await _fill_section_dates('[data-automation-id="workExperienceSection"]', exp.start_date, exp.end_date, exp.current)
 
     if profile.education:
         edu = profile.education[0]
@@ -841,6 +953,29 @@ async def _fill_workday_experience_and_education(
                         await field_loc.fill(val)
                 except Exception:
                     pass
+        # Populate Education Degree dropdown if visible and empty
+        if edu.degree:
+            deg_btn = page.locator('[data-automation-id="educationSection"] [data-automation-id="degree"], [data-automation-id="educationSection"] button[aria-haspopup="listbox"]').first
+            try:
+                if await deg_btn.is_visible(timeout=300):
+                    cur_deg = (await deg_btn.inner_text()).strip().lower()
+                    if not cur_deg or cur_deg == "select one":
+                        await deg_btn.click(force=True)
+                        await page.wait_for_timeout(450)
+                        opts_loc = page.locator('[role="listbox"] [role="option"], [data-automation-id="promptOption"]')
+                        cnt = await opts_loc.count()
+                        opt_texts = [(await opts_loc.nth(i).inner_text()).strip() for i in range(cnt)]
+                        best_deg = FieldResolver._match_option(edu.degree, opt_texts)
+                        for i, t in enumerate(opt_texts):
+                            if t.lower() == best_deg.lower():
+                                await opts_loc.nth(i).click(force=True)
+                                await page.wait_for_timeout(250)
+                                break
+                        else:
+                            await page.keyboard.press("Escape")
+            except Exception:
+                pass
+        await _fill_section_dates('[data-automation-id="educationSection"]', edu.start_date, edu.end_date, False)
     log_fn("info", "Checked Workday Experience & Education sections.")
 
 
@@ -1137,14 +1272,8 @@ async def run_workday_flow(
                         filled_summary[f["label"]] = resolved_map[fid].value
                     elif f.get("required", True):
                         fill_failures.append(
-                            PendingQuestion(
-                                field_id=fid,
-                                label=f["label"],
-                                field_type=f.get("field_type", "text"),
-                                required=True,
-                                options=f.get("options") or [],
-                                suggested_answer=resolved_map[fid].value,
-                                confidence=resolved_map[fid].confidence,
+                            build_fill_failure_question(
+                                f, fid, resolved_map[fid].value, resolved_map[fid].confidence, resolver
                             )
                         )
 
@@ -1152,6 +1281,8 @@ async def run_workday_flow(
             if all_pending:
                 shot = await save_screenshot(page, job_id, f"wd_step{step}_questions", full_page=True, db=resolver.db)
                 reason = f"{len(all_pending)} required field(s) need your input on '{step_hdr.strip()}'."
+                if fill_failures and not pending:
+                    reason = f"Could not auto-select '{fill_failures[0].label}' on '{step_hdr.strip()}'. Pick an option below or tap Live Browser."
                 log_fn("warning", reason)
                 return AutomationOutcome(
                     status=JobStatus.WAITING_USER,
@@ -1163,7 +1294,7 @@ async def run_workday_flow(
 
         btn_kind, btn_loc = await _find_workday_next_or_submit(page)
         if btn_loc is None:
-            shot = await save_screenshot(page, job_id, f"wd_step{step}_paused", db=resolver.db)
+            shot = await save_screenshot(page, job_id, f"wd_step{step}_paused", full_page=True, db=resolver.db)
             is_empty_wd_shell = await page.evaluate(
                 """() => {
                     const txt = (document.body?.innerText || '').toLowerCase();
@@ -1172,9 +1303,9 @@ async def run_workday_flow(
                 }"""
             )
             pause_msg = (
-                "Workday application content did not load inside this cloud browser (often blocked by employer Cloudflare / datacenter IP checks). Open from your laptop browser session or inspect in Remote Browser View."
+                "Workday application content did not load inside this cloud browser (often blocked by employer Cloudflare / datacenter IP checks). Tap Live Browser below or run from your laptop."
                 if is_empty_wd_shell and not fields
-                else "Could not locate Workday Next/Submit button automatically. Please inspect the browser window and click Resume."
+                else "Could not locate Workday Next/Submit button automatically. Check Live Browser below and tap Resume Automation."
             )
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,

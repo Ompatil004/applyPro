@@ -94,7 +94,12 @@ async def detect_captcha_or_block(page: Page) -> Optional[str]:
             }"""
         )
         if finding:
-            return f"{finding} Please complete verification in the browser window, then click Resume."
+            if "security check" in finding.lower():
+                return (
+                    f"{finding} If the employer blocks cloud datacenter IPs, inspect Live Browser below "
+                    "or run AutoApply locally from your laptop."
+                )
+            return f"{finding} Complete verification in Live Browser below, then tap Resume Automation."
     except Exception:
         pass
     return None
@@ -105,22 +110,25 @@ async def has_blocking_interstitial(page: Page) -> Optional[str]:
     msg = await detect_captcha_or_block(page)
     if not msg:
         return None
-    has_inputs = await page.evaluate(
-        """() => {
-            const inputs = document.querySelectorAll('input:not([type="hidden"]):not([type="submit"]), textarea, select');
-            return Array.from(inputs).some(el => {
-                const r = el.getBoundingClientRect();
-                return r.width > 20 && r.height > 14 && window.getComputedStyle(el).display !== 'none';
-            });
-        }"""
-    )
+    try:
+        has_inputs = await page.evaluate(
+            """() => {
+                const inputs = document.querySelectorAll('input:not([type="hidden"]):not([type="submit"]), textarea, select');
+                return Array.from(inputs).some(el => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 20 && r.height > 14 && window.getComputedStyle(el).display !== 'none';
+                });
+            }"""
+        )
+    except Exception:
+        return None
     if not has_inputs or "Human verification gate" in msg or "Active CAPTCHA challenge popup" in msg:
         return msg
     return None
 
 
 async def detect_login_wall(page: Page) -> Optional[str]:
-    """Detect sign-in / create-account walls so the user can authenticate manually."""
+    """Detect sign-in / create-account walls so the user can authenticate cleanly in-app."""
     try:
         finding = await page.evaluate(
             """() => {
@@ -149,8 +157,8 @@ async def detect_login_wall(page: Page) -> Optional[str]:
                         || t.includes('continue without')
                     );
                 });
-                if (pwInputs.length > 0 && appInputs.length === 0 && !guestMethodBtn) {
-                    return 'Account login required before accessing the application form.';
+                if (pwInputs.length > 0 && !guestMethodBtn && (appInputs.length === 0 || pwInputs.length >= 2)) {
+                    return 'Account sign-in / registration required before continuing.';
                 }
                 const authChooser = Array.from(document.querySelectorAll('button, a')).filter(isVisible).some(el => {
                     const t = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
@@ -163,7 +171,49 @@ async def detect_login_wall(page: Page) -> Optional[str]:
             }"""
         )
         if finding:
-            return f"{finding} Please sign in inside the opened browser window (your session will be saved), then click Resume."
+            return f"{finding} Enter your credentials in Quick Portal Sign-In / Create Account below (or use Live Browser), then tap Continue."
     except Exception:
         pass
     return None
+
+
+async def detect_auth_mode(page: Page) -> str:
+    """Return 'register' | 'email_verify' | 'login' | 'none' for the currently visible screen."""
+    try:
+        mode = await page.evaluate(
+            """() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    return style.display !== 'none' && style.visibility !== 'hidden' && (el.offsetWidth > 0 || el.offsetHeight > 0);
+                };
+                const txt = (document.body?.innerText || '').toLowerCase();
+                if (
+                    txt.includes('verification code') ||
+                    txt.includes('verify your account') ||
+                    txt.includes('verify your email')
+                ) {
+                    return 'email_verify';
+                }
+                const createBtn = document.querySelector('[data-automation-id="createAccountSubmitButton"], [data-automation-id="verifyPassword"]');
+                if (isVisible(createBtn)) return 'register';
+                const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVisible);
+                if (pwInputs.length >= 2) return 'register';
+                if (pwInputs.length === 1) {
+                    const regBtn = Array.from(document.querySelectorAll('button, input[type="submit"], h1, h2')).filter(isVisible).some(el => {
+                        const t = (el.innerText || el.value || '').trim().toLowerCase();
+                        return /^(register|create account|sign up|create your account)$/.test(t) || t.includes('create account') || t.includes('register to apply');
+                    });
+                    if (regBtn) return 'register';
+                    return 'login';
+                }
+                const wdSignIn = document.querySelector('[data-automation-id="signInContent"], [data-automation-id="signInSubmitButton"]');
+                if (isVisible(wdSignIn)) return 'login';
+                return 'none';
+            }"""
+        )
+        if mode and mode != "none":
+            return str(mode)
+    except Exception:
+        pass
+    return "login" if await detect_login_wall(page) else "none"

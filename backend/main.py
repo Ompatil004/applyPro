@@ -564,7 +564,7 @@ async def rerun_job(job_id: str) -> JobRecord:
     job.resume_source_mode = ""
     job.logs.append(JobLogEntry(level="info", message="Re-queued for automation run."))
     saved = db.save_job(job)
-    await manager.enqueue_job(job.id)
+    await manager.enqueue_job(job.id, user_answers=dict(job.saved_answers or {}))
     return saved
 
 
@@ -575,7 +575,8 @@ async def resume_job(job_id: str, req: ResumeAnswersRequest) -> JobRecord:
         raise HTTPException(status_code=404, detail="Job not found.")
 
     manager.save_resume_answers_to_qa_bank(job, req.answers, req.save_to_qa_bank)
-    expanded_answers = dict(req.answers)
+    expanded_answers = dict(job.saved_answers or {})
+    expanded_answers.update({k: str(v).strip() for k, v in req.answers.items() if str(v).strip()})
     pending_by_id = {pq.field_id: pq for pq in job.pending_questions}
     for fid, val in req.answers.items():
         pq = pending_by_id.get(fid)
@@ -586,8 +587,10 @@ async def resume_job(job_id: str, req: ResumeAnswersRequest) -> JobRecord:
     if job.status == JobStatus.READY_TO_SUBMIT and auto_submit_override is None:
         auto_submit_override = True
 
+    job.saved_answers = expanded_answers
     job.status = JobStatus.QUEUED
     job.pause_reason = ""
+    job.error_message = ""
     job.logs.append(JobLogEntry(level="info", message="Resuming automation with user confirmation/answers..."))
     saved = db.save_job(job)
     await manager.enqueue_job(job.id, user_answers=expanded_answers, auto_submit_override=auto_submit_override)
@@ -662,9 +665,10 @@ async def browser_signin(job_id: str, req: PortalSignInRequest) -> dict[str, obj
         if job:
             job.status = JobStatus.QUEUED
             job.pause_reason = ""
+            job.error_message = ""
             job.logs.append(JobLogEntry(level="info", message="Sign-in succeeded; resuming application automatically..."))
             db.save_job(job)
-            await manager.enqueue_job(job.id)
+            await manager.enqueue_job(job.id, user_answers=dict(job.saved_answers or {}))
             resumed = True
 
     res["resumed"] = resumed
