@@ -863,12 +863,26 @@ Developer using Python and React, seeking a software engineering role.
         dl_master = client.get(f"/api/jobs/{job_master.id}/resume-pdf")
         assert dl_master.status_code == 200
         assert dl_master.content == pdf_bytes
+        assert dl_master.headers["content-disposition"].startswith("inline;")
+
+        # Disk-backed PDF still returns inline by default and attachment with ?download=1
+        disk_pdf = tmp_path / "disk_resume.pdf"
+        disk_pdf.write_bytes(pdf_bytes)
+        job_disk = JobRecord(url="https://example.com/job/disk", title="SWE", tailored_resume_pdf_path=str(disk_pdf))
+        test_db.save_job(job_disk)
+        disk_inline = client.get(f"/api/jobs/{job_disk.id}/resume-pdf")
+        assert disk_inline.status_code == 200
+        assert disk_inline.headers["content-disposition"].startswith("inline;")
+        disk_dl = client.get(f"/api/jobs/{job_disk.id}/resume-pdf?download=1")
+        assert disk_dl.status_code == 200
+        assert disk_dl.headers["content-disposition"].startswith("attachment;")
 
         job_latex = JobRecord(url="https://example.com/job/latex", title="Python Dev", tailor_resume=True, resume_source_mode="latex_tailored")
         test_db.save_job(job_latex)
         test_db.save_job_resume_tex(job_latex.id, prev_body["tailored_latex"])
-        dl_tex = client.get(f"/api/jobs/{job_latex.id}/resume-tex")
+        dl_tex = client.get(f"/api/jobs/{job_latex.id}/resume-tex?download=1")
         assert dl_tex.status_code == 200
+        assert dl_tex.headers["content-disposition"].startswith("attachment;")
         assert "Python Backend Developer" in dl_tex.text
 
 

@@ -848,9 +848,21 @@ async def run_workday_flow(
         btn_kind, btn_loc = await _find_workday_next_or_submit(page)
         if btn_loc is None:
             shot = await save_screenshot(page, job_id, f"wd_step{step}_paused", db=resolver.db)
+            is_empty_wd_shell = await page.evaluate(
+                """() => {
+                    const txt = (document.body?.innerText || '').toLowerCase();
+                    const hasFormStuff = document.querySelectorAll('input:not([type="hidden"]), textarea, select, [data-automation-id="applyManually"], [data-automation-id="jobPostingHeader"]').length > 0;
+                    return !hasFormStuff && txt.includes('workday') && !txt.includes('start your application');
+                }"""
+            )
+            pause_msg = (
+                "Workday application content did not load inside this cloud browser (often blocked by employer Cloudflare / datacenter IP checks). Open from your laptop browser session or inspect in Remote Browser View."
+                if is_empty_wd_shell and not fields
+                else "Could not locate Workday Next/Submit button automatically. Please inspect the browser window and click Resume."
+            )
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,
-                pause_reason="Could not locate Workday Next/Submit button automatically. Please inspect the browser window and click Resume.",
+                pause_reason=pause_msg,
                 filled_summary=filled_summary,
                 screenshot_path=shot,
             )

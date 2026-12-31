@@ -659,7 +659,7 @@ export function DashboardView({
                       </button>
                       <a
                         className="btn btn-secondary btn-sm"
-                        href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/resume-pdf`}
+                        href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/resume-pdf?download=1`}
                         target="_blank"
                         rel="noreferrer"
                       >
@@ -668,7 +668,7 @@ export function DashboardView({
                       {selectedJob.tailored_resume_tex_path && (
                         <a
                           className="btn btn-secondary btn-sm"
-                          href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/resume-tex`}
+                          href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/resume-tex?download=1`}
                           target="_blank"
                           rel="noreferrer"
                         >
@@ -858,7 +858,7 @@ export function DashboardView({
                       </button>
                       <a
                         className="btn btn-secondary btn-sm"
-                        href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/resume-pdf`}
+                        href={`/api/jobs/${encodeURIComponent(selectedJob.id)}/resume-pdf?download=1`}
                         target="_blank"
                         rel="noreferrer"
                       >
@@ -934,7 +934,7 @@ export function DashboardView({
                   {modalJob?.tailored_resume_tex_path && (
                     <a
                       className="btn btn-secondary btn-sm"
-                      href={`/api/jobs/${encodeURIComponent(resumeModalJobId)}/resume-tex`}
+                      href={`/api/jobs/${encodeURIComponent(resumeModalJobId)}/resume-tex?download=1`}
                       target="_blank"
                       rel="noreferrer"
                     >
@@ -943,7 +943,7 @@ export function DashboardView({
                   )}
                   <a
                     className="btn btn-primary btn-sm"
-                    href={`/api/jobs/${encodeURIComponent(resumeModalJobId)}/resume-pdf`}
+                    href={`/api/jobs/${encodeURIComponent(resumeModalJobId)}/resume-pdf?download=1`}
                     target="_blank"
                     rel="noreferrer"
                   >

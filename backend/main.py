@@ -651,44 +651,51 @@ def _load_tailored_for_job(job: JobRecord) -> Optional[TailoredResumeData]:
     return None
 
 
+def _file_disposition_response(
+    content: bytes,
+    media_type: str,
+    filename: str,
+    download: bool = False,
+) -> Response:
+    disposition = "attachment" if download else "inline"
+    safe_name = Path(filename).name
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'{disposition}; filename="{safe_name}"'},
+    )
+
+
 @app.get("/api/jobs/{job_id}/resume-pdf")
-async def download_tailored_pdf(job_id: str) -> Response:
+async def download_tailored_pdf(job_id: str, download: bool = False) -> Response:
     job = db.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
     path = Path(job.tailored_resume_pdf_path) if job.tailored_resume_pdf_path else (TAILORED_DIR / f"{job.id}_resume.pdf")
     if path.exists():
-        return FileResponse(path, media_type="application/pdf", filename=path.name)
+        return _file_disposition_response(path.read_bytes(), "application/pdf", path.name, download=download)
     pdf_bytes = db.get_job_resume_pdf(job.id)
     if pdf_bytes:
-        return Response(
-            content=pdf_bytes,
-            media_type="application/pdf",
-            headers={"Content-Disposition": f'inline; filename="{path.name}"'},
-        )
+        return _file_disposition_response(pdf_bytes, "application/pdf", path.name, download=download)
     tex_src = db.get_job_resume_tex(job.id)
     if tex_src:
         ok, _err, _compiler = compile_latex_to_pdf(tex_src, path)
         if ok and path.exists():
-            return FileResponse(path, media_type="application/pdf", filename=path.name)
+            return _file_disposition_response(path.read_bytes(), "application/pdf", path.name, download=download)
     if job.resume_source_mode == "master_pdf":
         master_bytes = db.get_master_resume_pdf()
         if master_bytes:
-            return Response(
-                content=master_bytes,
-                media_type="application/pdf",
-                headers={"Content-Disposition": f'inline; filename="{path.name}"'},
-            )
+            return _file_disposition_response(master_bytes, "application/pdf", path.name, download=download)
     tailored = _load_tailored_for_job(job)
     if tailored is None:
         raise HTTPException(status_code=404, detail="Resume PDF not generated yet.")
     html = render_resume_html(db.get_profile(), tailored)
     await generate_resume_pdf(html, path, use_system_chrome=db.get_settings().use_system_chrome)
-    return FileResponse(path, media_type="application/pdf", filename=path.name)
+    return _file_disposition_response(path.read_bytes(), "application/pdf", path.name, download=download)
 
 
 @app.get("/api/jobs/{job_id}/resume-tex")
-async def download_job_latex(job_id: str) -> Response:
+async def download_job_latex(job_id: str, download: bool = False) -> Response:
     job = db.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -700,10 +707,11 @@ async def download_job_latex(job_id: str) -> Response:
     if not tex_src:
         raise HTTPException(status_code=404, detail="LaTeX source was not used for this job.")
     fname = f"{job.id}_resume.tex"
-    return Response(
-        content=tex_src,
-        media_type="application/x-tex; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    return _file_disposition_response(
+        tex_src.encode("utf-8"),
+        "text/plain; charset=utf-8" if not download else "application/x-tex; charset=utf-8",
+        fname,
+        download=download,
     )
 
 
