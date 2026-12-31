@@ -222,11 +222,17 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
                     if (/^select one$/i.test(currentVal)) currentVal = '';
                 } else if (el.getAttribute('data-uxi-widget-type') === 'selectinput' || el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]')) {
                     fieldType = 'selectinput';
-                    const msBox = el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]') || el.parentElement;
+                    const msBox = el.closest('[data-automation-id="multiselectInputContainer"]')
+                        || (el.parentElement && el.parentElement.closest('[data-uxi-multiselect-id], [data-automation-id^="formField"]'))
+                        || el.closest('[data-automation-id^="formField"]')
+                        || el.parentElement;
                     const pills = msBox
                         ? Array.from(msBox.querySelectorAll('[data-uxi-widget-type="selectinputlistitem"], [data-automation-id="selectedItem"], li[data-automation-id="menuItem"]'))
                         : [];
-                    const pillTexts = pills.map(p => (p.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+                    const pillTexts = pills.map(p => {
+                        const opt = p.querySelector('[data-automation-id="promptOption"]');
+                        return ((opt ? opt.innerText : p.innerText) || '').replace(/\\s+/g, ' ').replace(/^[×✕]\\s*/, '').trim();
+                    }).filter(Boolean);
                     currentVal = pillTexts.length ? pillTexts.join(', ') : (el.value || '').trim();
                 } else if (type === 'number' || type === 'date' || type === 'email' || type === 'tel' || type === 'url') {
                     fieldType = type;
@@ -467,10 +473,16 @@ async def _fill_control(
             async def _get_pill_texts() -> list[str]:
                 return await loc.evaluate(
                     """(el) => {
-                        const box = el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]') || el.parentElement;
+                        const box = el.closest('[data-automation-id="multiselectInputContainer"]')
+                            || (el.parentElement && el.parentElement.closest('[data-uxi-multiselect-id], [data-automation-id^="formField"]'))
+                            || el.closest('[data-automation-id^="formField"]')
+                            || el.parentElement;
                         if (!box) return [];
                         const pills = Array.from(box.querySelectorAll('[data-uxi-widget-type="selectinputlistitem"], [data-automation-id="selectedItem"], li[data-automation-id="menuItem"]'));
-                        return pills.map(p => (p.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+                        return pills.map(p => {
+                            const opt = p.querySelector('[data-automation-id="promptOption"]');
+                            return ((opt ? opt.innerText : p.innerText) || '').replace(/\\s+/g, ' ').replace(/^[×✕]\\s*/, '').trim();
+                        }).filter(Boolean);
                     }"""
                 )
 
@@ -539,7 +551,10 @@ async def _fill_control(
                     break
                 removed = await loc.evaluate(
                     """(el) => {
-                        const box = el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]') || el.parentElement;
+                        const box = el.closest('[data-automation-id="multiselectInputContainer"]')
+                            || (el.parentElement && el.parentElement.closest('[data-uxi-multiselect-id], [data-automation-id^="formField"]'))
+                            || el.closest('[data-automation-id^="formField"]')
+                            || el.parentElement;
                         if (!box) return false;
                         const btn = box.querySelector('[data-automation-id="DELETE_charm"], [data-automation-id="selectedItem"] button, li[data-automation-id="menuItem"] button');
                         if (btn) { btn.click(); return true; }
@@ -572,7 +587,7 @@ async def _fill_control(
                         const candidateBoxes = [
                             ...Array.from(document.querySelectorAll('[role="listbox"]')),
                             ...Array.from(document.querySelectorAll('[data-automation-id="promptMenu"], [data-automation-id="responsiveMonikerPopup"], [role="menu"]')),
-                        ].filter(b => isVis(b) && !b.closest('[data-uxi-multiselect-id]'));
+                        ].filter(b => isVis(b) && !b.closest('[data-automation-id="multiselectInputContainer"]') && !b.closest('[data-uxi-widget-type="selectinputlistitem"]'));
                         const activeBox = candidateBoxes.find(b => b.getAttribute('role') === 'listbox')
                             ? candidateBoxes.filter(b => b.getAttribute('role') === 'listbox').slice(-1)[0]
                             : candidateBoxes.slice(-1)[0];
@@ -583,7 +598,8 @@ async def _fill_control(
                         ).filter(el =>
                             isVis(el)
                             && !el.closest('[data-automation-id="selectedItem"]')
-                            && !el.closest('[data-uxi-multiselect-id]')
+                            && !el.closest('[data-automation-id="multiselectInputContainer"]')
+                            && !el.closest('[data-uxi-widget-type="selectinputlistitem"]')
                             && !el.closest('[data-automation-id="backButton"]')
                         );
 

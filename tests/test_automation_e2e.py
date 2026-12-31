@@ -1179,21 +1179,21 @@ Engineer building web applications, seeking a software engineering role.
                 <h2 data-automation-id="pageHeaderTitle">My Information</h2>
                 <div data-automation-id="formField-source">
                   <label for="srcInp">How Did You Hear About Us? *</label>
-                  <div data-uxi-multiselect-id="ms_src" data-automation-id="multiselectInputContainer">
+                  <div data-automation-id="multiselectInputContainer">
                     <ul id="src-pills"></ul>
-                    <input id="srcInp" type="text" data-uxi-widget-type="selectinput" />
+                    <input id="srcInp" type="text" data-uxi-widget-type="selectinput" data-uxi-multiselect-id="inp_src" />
                   </div>
                 </div>
                 <div data-automation-id="formField-countryCode">
                   <label for="ccInp">Country Phone Code *</label>
-                  <div data-uxi-multiselect-id="ms_cc" data-automation-id="multiselectInputContainer">
+                  <div data-automation-id="multiselectInputContainer">
                     <ul id="cc-pills">
                       <li data-automation-id="selectedItem" data-uxi-widget-type="selectinputlistitem">
                         <span>Albania (+355)</span>
                         <button type="button" data-automation-id="DELETE_charm" onclick="this.parentElement.remove()">x</button>
                       </li>
                     </ul>
-                    <input id="ccInp" type="text" data-uxi-widget-type="selectinput" />
+                    <input id="ccInp" type="text" data-uxi-widget-type="selectinput" data-uxi-multiselect-id="inp_cc" />
                   </div>
                 </div>
                 <button type="button" data-automation-id="bottom-navigation-next-button" onclick="
