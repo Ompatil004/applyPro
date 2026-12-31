@@ -845,36 +845,86 @@ async def _fill_control(
         if ftype == "listbox":
             try:
                 await loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
-                await page.wait_for_timeout(150)
+                await page.wait_for_timeout(120)
             except Exception:
                 pass
             await page.keyboard.press("Escape")
-            await page.wait_for_timeout(120)
+            await page.wait_for_timeout(100)
             await loc.click(force=True, timeout=3000)
-            listbox_opts = page.locator('[role="listbox"] [role="option"], [role="listbox"] li, [role="listbox"] a, [data-automation-id="promptOption"]')
+
+            search_hint = (country_hint or value).strip() if any(tok in label.lower() for tok in ("country phone", "phone country", "dial code")) else value.strip()
+            popup_search = await find_first_visible(
+                page,
+                '[role="listbox"] input, [role="dialog"] input[type="text"], [role="dialog"] input[type="search"], .select2-search__field, .choices__input--cloned',
+            )
+            if popup_search is not None and search_hint:
+                try:
+                    await popup_search.fill(search_hint)
+                    await page.wait_for_timeout(350)
+                except Exception:
+                    pass
+
             for _ in range(4):
-                await page.wait_for_timeout(300)
-                if await listbox_opts.count() > 0:
+                await page.wait_for_timeout(280)
+                opt_count = await page.evaluate(
+                    """() => document.querySelectorAll('[role="listbox"] [role="option"], [role="listbox"] li, [role="listbox"] a, [data-automation-id="promptOption"], .select2-results__option').length"""
+                )
+                if opt_count > 0:
                     break
-            cnt = await listbox_opts.count()
-            opt_items: list[tuple[int, str]] = []
-            for i in range(cnt):
-                txt = (await listbox_opts.nth(i).inner_text()).strip()
-                if txt and not re.match(r"^(?:select(?:\s+an?\s+option|\s+one)?|searching\.\.\.|loading)$", txt, re.I):
-                    opt_items.append((i, txt))
-            opt_texts = [t for _, t in opt_items]
+
+            raw_opts = await page.evaluate(
+                """() => {
+                    const isVis = (el) => {
+                        const s = window.getComputedStyle(el);
+                        return s.display !== 'none' && s.visibility !== 'hidden' && (el.offsetWidth > 0 || el.offsetHeight > 0);
+                    };
+                    const nodes = Array.from(document.querySelectorAll(
+                        '[role="listbox"] [role="option"], [role="listbox"] li, [role="listbox"] a, [data-automation-id="promptOption"], .select2-results__option'
+                    )).filter(isVis);
+                    return nodes.map((el, idx) => ({
+                        idx,
+                        txt: (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim(),
+                    })).filter(it => it.txt && !/^(?:select(?:\\s+an?\\s+option|\\s+one)?|searching\\.\\.\\.|loading)$/i.test(it.txt));
+                }"""
+            )
+            opt_texts = [item["txt"] for item in raw_opts]
             matched_opt = FieldResolver._match_option(value, opt_texts) if opt_texts else value
             if matched_opt == value and country_hint and any(tok in label.lower() for tok in ("country phone", "phone country", "dial code")):
                 matched_opt = FieldResolver._match_option(country_hint, opt_texts)
             target_low = value.strip().lower()
             matched_low = matched_opt.strip().lower()
-            for i, txt in opt_items:
-                if txt.lower() in (matched_low, target_low) or target_low in txt.lower():
-                    opt_loc = listbox_opts.nth(i)
+            chosen_idx: Optional[int] = None
+            for item in raw_opts:
+                t_low = item["txt"].lower()
+                if t_low in (matched_low, target_low) or target_low in t_low:
+                    chosen_idx = item["idx"]
+                    break
+
+            if chosen_idx is not None:
+                marked = await page.evaluate(
+                    """(targetIdx) => {
+                        document.querySelectorAll('[data-aa-pick-opt]').forEach(n => n.removeAttribute('data-aa-pick-opt'));
+                        const isVis = (el) => {
+                            const s = window.getComputedStyle(el);
+                            return s.display !== 'none' && s.visibility !== 'hidden' && (el.offsetWidth > 0 || el.offsetHeight > 0);
+                        };
+                        const nodes = Array.from(document.querySelectorAll(
+                            '[role="listbox"] [role="option"], [role="listbox"] li, [role="listbox"] a, [data-automation-id="promptOption"], .select2-results__option'
+                        )).filter(isVis);
+                        const node = nodes[targetIdx];
+                        if (!node) return false;
+                        node.setAttribute('data-aa-pick-opt', '1');
+                        return true;
+                    }""",
+                    chosen_idx,
+                )
+                if marked:
+                    opt_loc = page.locator('[data-aa-pick-opt="1"]').first
                     await opt_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
                     await opt_loc.click(force=True)
                     await page.wait_for_timeout(250)
                     return True
+
             if opt_texts:
                 field_meta["_live_options"] = opt_texts[:25]
             await page.keyboard.press("Escape")
