@@ -556,6 +556,7 @@ async def rerun_job(job_id: str) -> JobRecord:
     job.pause_reason = ""
     job.error_message = ""
     job.pending_questions = []
+    job.filled_summary = {}
     job.pre_submit_screenshot_path = None
     job.submitted_url = ""
     job.tailored_resume_pdf_path = None

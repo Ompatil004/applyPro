@@ -463,22 +463,27 @@ async def _fill_control(
             return False
 
         if ftype == "selectinput":
-            already_matches = await loc.evaluate(
-                """(el, target) => {
-                    const box = el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]') || el.parentElement;
-                    if (!box) return false;
-                    const pills = Array.from(box.querySelectorAll('[data-uxi-widget-type="selectinputlistitem"], [data-automation-id="selectedItem"], li[data-automation-id="menuItem"]'));
-                    const tLow = target.trim().toLowerCase();
-                    const tDigits = target.replace(/\\D/g, '');
-                    return pills.some(p => {
-                        const txt = (p.innerText || '').trim().toLowerCase();
-                        if (!txt) return false;
-                        return txt === tLow || txt.includes(tLow) || (tDigits && txt.includes(tDigits));
-                    });
-                }""",
-                value,
-            )
-            if already_matches:
+            async def _has_selected_pill(check_queries: Optional[list[str]] = None) -> bool:
+                return bool(
+                    await loc.evaluate(
+                        """(el, queries) => {
+                            const box = el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]') || el.parentElement;
+                            if (!box) return false;
+                            const pills = Array.from(box.querySelectorAll('[data-uxi-widget-type="selectinputlistitem"], [data-automation-id="selectedItem"], li[data-automation-id="menuItem"]'));
+                            const pillTexts = pills.map(p => (p.innerText || '').trim().toLowerCase()).filter(Boolean);
+                            if (!pillTexts.length) return false;
+                            if (!queries || !queries.length) return true;
+                            return queries.some(q => {
+                                const qLow = q.trim().toLowerCase();
+                                const qDigits = q.replace(/\\D/g, '');
+                                return pillTexts.some(txt => txt === qLow || txt.includes(qLow) || (qDigits && txt.includes(qDigits)));
+                            });
+                        }""",
+                        check_queries or [],
+                    )
+                )
+
+            if await _has_selected_pill([value]):
                 return True
 
             try:
@@ -486,32 +491,98 @@ async def _fill_control(
                 await page.wait_for_timeout(150)
             except Exception:
                 pass
-            await page.keyboard.press("Escape")
-            await page.wait_for_timeout(150)
-            await loc.click(force=True, timeout=3000)
-            await loc.fill("")
-            await loc.type(value.strip(), delay=25)
-            await page.keyboard.press("Enter")
-            await page.wait_for_timeout(750)
 
-            search_opts = page.locator('[role="listbox"] [role="option"], [data-automation-id="promptOption"]')
-            s_cnt = await search_opts.count()
-            target_low = value.strip().lower()
-            target_digits = re.sub(r"\D", "", value)
-            for i in range(s_cnt):
-                opt_loc = search_opts.nth(i)
-                try:
-                    if not await opt_loc.is_visible(timeout=100):
+            label_low = label.lower()
+            if any(tok in label_low for tok in ("hear about", "referral source", "source")):
+                match_queries = [value, "career website", "careers site", "career site", "company website", "website", "job board", "linkedin", "online", "internet"]
+                search_terms = [value, "Career", "Website", "LinkedIn", "Job Board"]
+            else:
+                match_queries = [value]
+                search_terms = [value]
+
+            async def _click_best_popup_option(allow_first_leaf: bool = False) -> bool:
+                opts = page.locator('[role="listbox"] [role="option"], [data-automation-id="promptOption"]')
+                cnt = await opts.count()
+                visible_texts: list[tuple[int, str]] = []
+                for i in range(cnt):
+                    cand = opts.nth(i)
+                    try:
+                        if not await cand.is_visible(timeout=80):
+                            continue
+                        txt = (await cand.inner_text()).strip()
+                    except Exception:
                         continue
-                    txt = (await opt_loc.inner_text()).strip()
+                    t_low = txt.lower()
+                    if not txt or "searching" in t_low or "no items" in t_low or "no matches" in t_low:
+                        continue
+                    visible_texts.append((i, txt))
+
+                if not visible_texts:
+                    return False
+
+                chosen_idx: Optional[int] = None
+                for q in match_queries:
+                    q_low = q.strip().lower()
+                    q_digits = re.sub(r"\D", "", q)
+                    if not q_low:
+                        continue
+                    for idx, txt in visible_texts:
+                        if txt.lower() == q_low:
+                            chosen_idx = idx
+                            break
+                    if chosen_idx is not None:
+                        break
+                    for idx, txt in visible_texts:
+                        t_low = txt.lower()
+                        if q_low in t_low or (q_digits and len(q_digits) >= 2 and q_digits in txt):
+                            chosen_idx = idx
+                            break
+                    if chosen_idx is not None:
+                        break
+
+                if chosen_idx is None and allow_first_leaf:
+                    chosen_idx = visible_texts[0][0]
+
+                if chosen_idx is None:
+                    return False
+
+                opt_loc = opts.nth(chosen_idx)
+                await opt_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                await opt_loc.click(force=True)
+                await page.wait_for_timeout(450)
+                return True
+
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(120)
+            await loc.click(force=True, timeout=3000)
+            await page.wait_for_timeout(550)
+
+            if await _click_best_popup_option(allow_first_leaf=False):
+                if await _has_selected_pill():
+                    return True
+                await page.wait_for_timeout(400)
+                if await _click_best_popup_option(allow_first_leaf=True) and await _has_selected_pill():
+                    return True
+
+            for term in search_terms:
+                try:
+                    await loc.click(force=True, timeout=2000)
+                    await loc.fill("")
+                    await loc.type(term.strip(), delay=25)
+                    await page.keyboard.press("Enter")
                 except Exception:
                     continue
-                t_low = txt.lower()
-                if t_low == target_low or target_low in t_low or (target_digits and target_digits in txt):
-                    await opt_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
-                    await opt_loc.click(force=True)
-                    await page.wait_for_timeout(300)
-                    return True
+
+                for _ in range(6):
+                    await page.wait_for_timeout(350)
+                    if await _click_best_popup_option(allow_first_leaf=False):
+                        if await _has_selected_pill():
+                            return True
+                        await page.wait_for_timeout(400)
+                        if await _click_best_popup_option(allow_first_leaf=True) and await _has_selected_pill():
+                            return True
+                        break
+
             await page.keyboard.press("Escape")
             return False
 

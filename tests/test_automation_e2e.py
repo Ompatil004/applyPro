@@ -711,6 +711,46 @@ async def test_remote_browser_interaction_on_paused_page(
         assert await wd_phone_page.locator("#ext").input_value() == ""
         assert "Country Phone Code" not in [pq.label for pq in out_ph.pending_questions]
 
+        # Workday categorized/async selectinput for 'How Did You Hear About Us?' (submenu + fallback term)
+        wd_hear_page = await browser.new_page()
+        await wd_hear_page.set_content(
+            """<!DOCTYPE html><html><body>
+              <form onsubmit="event.preventDefault(); document.body.innerHTML='<p>Thank you for applying!</p>';">
+                <label for="hear-inp">How Did You Hear About Us? *</label>
+                <div id="hear-box" data-uxi-multiselect-id="m2" data-automation-id="multiselectInputContainer">
+                  <div id="hear-pills"></div>
+                  <input id="hear-inp" data-uxi-widget-type="selectinput" value="" />
+                </div>
+                <div id="hear-menu"></div>
+                <button data-automation-id="bottom-navigation-next-button" type="submit">Submit</button>
+              </form>
+              <script>
+                document.getElementById('hear-inp').addEventListener('click', () => {
+                  document.getElementById('hear-menu').innerHTML = '<div role="listbox"><div id="opt-jb" role="option" data-automation-id="promptOption">Job Board</div></div>';
+                  document.getElementById('opt-jb').addEventListener('click', () => {
+                    document.getElementById('hear-menu').innerHTML = '<div role="listbox"><div id="opt-li" role="option" data-automation-id="promptOption">LinkedIn</div></div>';
+                    document.getElementById('opt-li').addEventListener('click', () => {
+                      document.getElementById('hear-pills').innerHTML = '<li data-automation-id="menuItem" data-uxi-widget-type="selectinputlistitem">LinkedIn</li>';
+                      document.getElementById('hear-menu').innerHTML = '';
+                    });
+                  });
+                });
+              </script>
+            </body></html>"""
+        )
+        out_hear = await run_workday_flow(
+            page=wd_hear_page,
+            job_id="wd_hear",
+            profile=_build_profile(),
+            resolver=FieldResolver(profile=_build_profile(), db=db),
+            resume_pdf_path=None,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _l, _m: None,
+        )
+        assert out_hear.status == JobStatus.SUBMITTED
+        assert "Thank you for applying" in await wd_hear_page.content()
+
         await browser.close()
 
 
