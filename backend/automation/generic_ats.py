@@ -13,7 +13,7 @@ from backend.automation.base import (
     save_screenshot,
     try_click_apply_button,
 )
-from backend.automation.detector import detect_captcha_or_block, detect_login_wall, has_blocking_interstitial
+from backend.automation.detector import detect_auth_mode, detect_captcha_or_block, detect_login_wall, has_blocking_interstitial
 from backend.automation.workday import (
     AutomationOutcome,
     _check_confirmation,
@@ -21,6 +21,7 @@ from backend.automation.workday import (
     _scan_form_fields,
     _upload_resume_if_present,
     build_fill_failure_question,
+    prefill_non_credential_fields,
     verify_submission_outcome,
 )
 from backend.models import JobStatus, MasterProfile, PendingQuestion
@@ -218,7 +219,11 @@ async def run_generic_ats_flow(
             )
 
         if login_msg:
-            shot = await save_screenshot(page, job_id, f"step{step}_login", db=resolver.db)
+            if await detect_auth_mode(page) == "register":
+                pre_filled = await prefill_non_credential_fields(page, profile, resolver, log_fn)
+                if pre_filled:
+                    filled_summary.update(pre_filled)
+            shot = await save_screenshot(page, job_id, f"step{step}_login", full_page=True, db=resolver.db)
             log_fn("warning", login_msg)
             return AutomationOutcome(
                 status=JobStatus.WAITING_USER,

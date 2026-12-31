@@ -302,6 +302,14 @@ class FieldResolver:
             if opt.strip().lower() == t_low:
                 return opt
 
+        # Dial code matching (e.g. "+91" -> "India (+91)")
+        if t_low.startswith("+") and re.fullmatch(r"\+\d{1,4}", t_low):
+            wrapped = f"({t_low})"
+            for opt in options:
+                o_low = opt.strip().lower()
+                if wrapped in o_low or o_low.endswith(t_low) or f" {t_low}" in o_low:
+                    return opt
+
         # Numeric value matching against range options (e.g., "0" -> "0-1 LPA", "0-1 Year")
         if re.fullmatch(r"\d+(?:\.\d+)?", t_low):
             num_val = float(t_low)

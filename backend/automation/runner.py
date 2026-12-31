@@ -11,7 +11,7 @@ from playwright.async_api import BrowserContext, Page, Playwright, async_playwri
 from backend.automation.base import FieldResolver, dismiss_cookie_banners, extract_job_details, find_first_visible, save_screenshot, try_click_apply_button
 from backend.automation.detector import detect_auth_mode, detect_captcha_or_block, detect_login_wall, detect_platform
 from backend.automation.generic_ats import run_generic_ats_flow
-from backend.automation.workday import AutomationOutcome, _wait_for_workday_ready, run_workday_flow
+from backend.automation.workday import AutomationOutcome, _wait_for_workday_ready, prefill_non_credential_fields, run_workday_flow
 from backend.config import BROWSER_PROFILE_DIR, RESUMES_DIR, TAILORED_DIR, is_cloud_mode
 from backend.database import Database
 from backend.latex_engine import compile_latex_to_pdf, tailor_latex_deterministic, tailor_latex_resume
@@ -721,24 +721,19 @@ class AutomationManager:
         effective_create = create_account or detected_mode == "register"
 
         # If portal shows registration fields alongside password (e.g. Avature /Register, Workday Create Account),
-        # auto-populate First Name / Last Name / Phone from Master Profile cleanly before credentials.
+        # populate Country, State, Country Phone Code, Phone, Name, and Privacy checkboxes cleanly via FieldResolver.
         if effective_create:
-            p = self.db.get_profile().personal
-            profile_fill_map = [
-                ('input[name*="first" i], input[id*="first" i]', p.first_name),
-                ('input[name*="last" i], input[id*="last" i]', p.last_name),
-                ('input[name*="phone" i], input[type="tel"]', p.phone),
-            ]
-            for sel, pval in profile_fill_map:
-                if not pval:
-                    continue
-                ploc = await find_first_visible(page, sel)
-                if ploc is not None:
-                    try:
-                        if not (await ploc.input_value()).strip():
-                            await ploc.fill(pval)
-                    except Exception:
-                        pass
+            profile_reg = self.db.get_profile()
+            job_reg = self.db.get_job(job_id)
+            reg_resolver = FieldResolver(
+                profile=profile_reg,
+                db=self.db,
+                llm=None,
+                user_answers=dict((job_reg.saved_answers if job_reg else {}) or {}),
+                job_title=job_reg.title if job_reg else "",
+                company=job_reg.company if job_reg else "",
+            )
+            await prefill_non_credential_fields(page, profile_reg, reg_resolver, lambda _l, _m: None)
 
         email_selectors = [
             'input[data-automation-id="email"]:not([data-automation-id="beecatcher"])',

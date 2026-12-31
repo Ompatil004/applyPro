@@ -71,6 +71,48 @@ def _parse_month_year(raw: str) -> tuple[str, str]:
     return "", ""
 
 
+async def prefill_non_credential_fields(
+    page: Page,
+    profile: MasterProfile,
+    resolver: FieldResolver,
+    log_fn: Callable[[str, str], None],
+) -> dict[str, str]:
+    """Fill visible non-credential fields (e.g. Country, State, Phone on Register pages) in 2 passes for cascading dropdowns."""
+    filled: dict[str, str] = {}
+    for pass_idx in range(2):
+        fields = await _scan_form_fields(page)
+        candidates = []
+        for f in fields:
+            cur_val = str(f.get("current_value") or "").strip()
+            if cur_val:
+                continue
+            low = str(f.get("label") or "").lower()
+            if any(cred in low for cred in ("email", "e-mail", "username", "password", "confirm", "verify")):
+                continue
+            candidates.append(f)
+        if not candidates:
+            break
+        resolved_map, _ = await resolver.resolve_batch(candidates, confidence_threshold=0.78)
+        changed = False
+        for f in candidates:
+            fid = f["field_id"]
+            if fid in resolved_map and resolved_map[fid].confidence >= 0.78 and resolved_map[fid].value.strip():
+                ok = await _fill_control(
+                    page,
+                    f,
+                    resolved_map[fid].value,
+                    log_fn,
+                    country_hint=profile.personal.country,
+                )
+                if ok:
+                    filled[f["label"]] = resolved_map[fid].value
+                    changed = True
+        if not changed or pass_idx == 1:
+            break
+        await page.wait_for_timeout(600)
+    return filled
+
+
 @dataclass
 class AutomationOutcome:
     status: JobStatus
