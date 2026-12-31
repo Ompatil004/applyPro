@@ -1416,10 +1416,10 @@ async def test_universal_register_signin_and_workday_step2_and_loop_breaker(
                 <label for="fn">First Name</label><input id="fn" name="firstName" type="text" />
                 <label for="ln">Last Name</label><input id="ln" name="lastName" type="text" />
                 <label for="cc">Country phone code *</label>
-                <a id="cc" role="button" aria-haspopup="listbox" onclick="openRegMenu('cc', ['Select an option', 'United States (+1)', 'India (+91)'])">Select an option</a>
+                <a id="cc" role="button" aria-haspopup="listbox" onclick="openRegMenu('cc', ['Select an option', 'Albania (+355)', 'British Indian Ocean Territory (+246)', 'India (+91)'])">Select an option</a>
                 <label for="ph">Phone number *</label><input id="ph" type="tel" required />
                 <label for="cty">Country *</label>
-                <a id="cty" role="button" aria-haspopup="listbox" onclick="openRegMenu('cty', ['Select an option', 'United States', 'India'])">Select an option</a>
+                <a id="cty" role="button" aria-haspopup="listbox" onclick="openRegMenu('cty', ['Select an option', 'British Indian Ocean Territory', 'India'])">Select an option</a>
                 <label for="st">State/Province *</label>
                 <select id="st" required><option value="">Select</option></select>
                 <label for="em">Username / Email</label><input id="em" name="username" type="text" />
@@ -1499,7 +1499,7 @@ async def test_universal_register_signin_and_workday_step2_and_loop_breaker(
                 window.openDegMenu = function() {
                   const m = document.getElementById('menu');
                   m.style.display = 'block';
-                  m.innerHTML = `<div role="option" onclick="pickDeg(this.innerText)">Bachelor's Degree</div><div role="option">Master's Degree</div>`;
+                  m.innerHTML = `<div role="option">Bachelor Degree (Poland)</div><div role="option" onclick="pickDeg(this.innerText)">Bachelor's Degree</div><div role="option">Master's Degree</div>`;
                 };
                 window.pickDeg = function(v) {
                   document.getElementById('degBtn').innerText = v;

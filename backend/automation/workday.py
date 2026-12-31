@@ -71,6 +71,30 @@ def _parse_month_year(raw: str) -> tuple[str, str]:
     return "", ""
 
 
+async def _normalize_stale_fields(page: Page, fields: list[dict[str, Any]], profile: MasterProfile) -> None:
+    """Reset stale phone values in Phone Extension and wrong Country Phone Code pre-selections (e.g. Albania vs +91/India)."""
+    expected_code_digits = re.sub(r"\D", "", profile.personal.phone_country_code or "")
+    expected_country_low = (profile.personal.country or "").strip().lower()
+    for f in fields:
+        f_low = f["label"].lower()
+        cur_val = str(f.get("current_value") or "").strip()
+        if profile.personal.phone and "extension" in f_low and cur_val == profile.personal.phone.strip():
+            try:
+                ext_loc = page.locator(f'[data-autoapply-id="{f["field_id"]}"]').first
+                await ext_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                await ext_loc.click(force=True, timeout=2000)
+                await ext_loc.fill("")
+                f["current_value"] = ""
+            except Exception:
+                pass
+        elif any(tok in f_low for tok in ("country phone", "phone country", "dial code")) and cur_val:
+            cur_low = cur_val.lower()
+            matches_country = bool(expected_country_low and re.search(rf"\b{re.escape(expected_country_low)}\b", cur_low))
+            matches_code = bool(expected_code_digits and expected_code_digits in cur_val)
+            if (expected_country_low or expected_code_digits) and not (matches_country or matches_code):
+                f["current_value"] = ""
+
+
 async def prefill_non_credential_fields(
     page: Page,
     profile: MasterProfile,
@@ -81,6 +105,7 @@ async def prefill_non_credential_fields(
     filled: dict[str, str] = {}
     for pass_idx in range(2):
         fields = await _scan_form_fields(page)
+        await _normalize_stale_fields(page, fields, profile)
         candidates = []
         for f in fields:
             cur_val = str(f.get("current_value") or "").strip()
@@ -853,6 +878,31 @@ async def _fill_control(
             await loc.click(force=True, timeout=3000)
 
             search_hint = (country_hint or value).strip() if any(tok in label.lower() for tok in ("country phone", "phone country", "dial code")) else value.strip()
+
+            async def _read_listbox_options() -> list[dict[str, Any]]:
+                for _ in range(4):
+                    await page.wait_for_timeout(250)
+                    cnt_found = await page.evaluate(
+                        """() => document.querySelectorAll('[role="listbox"] [role="option"], [role="listbox"] li, [role="listbox"] a, [data-automation-id="promptOption"], .select2-results__option').length"""
+                    )
+                    if cnt_found > 0:
+                        break
+                return await page.evaluate(
+                    """() => {
+                        const isVis = (el) => {
+                            const s = window.getComputedStyle(el);
+                            return s.display !== 'none' && s.visibility !== 'hidden' && (el.offsetWidth > 0 || el.offsetHeight > 0);
+                        };
+                        const nodes = Array.from(document.querySelectorAll(
+                            '[role="listbox"] [role="option"], [role="listbox"] li, [role="listbox"] a, [data-automation-id="promptOption"], .select2-results__option'
+                        )).filter(isVis);
+                        return nodes.map((el, idx) => ({
+                            idx,
+                            txt: (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim(),
+                        })).filter(it => it.txt && !/^(?:select(?:\\s+an?\\s+option|\\s+one)?|searching\\.\\.\\.|loading)$/i.test(it.txt));
+                    }"""
+                )
+
             popup_search = await find_first_visible(
                 page,
                 '[role="listbox"] input, [role="dialog"] input[type="text"], [role="dialog"] input[type="search"], .select2-search__field, .choices__input--cloned',
@@ -864,41 +914,41 @@ async def _fill_control(
                 except Exception:
                     pass
 
-            for _ in range(4):
-                await page.wait_for_timeout(280)
-                opt_count = await page.evaluate(
-                    """() => document.querySelectorAll('[role="listbox"] [role="option"], [role="listbox"] li, [role="listbox"] a, [data-automation-id="promptOption"], .select2-results__option').length"""
-                )
-                if opt_count > 0:
-                    break
-
-            raw_opts = await page.evaluate(
-                """() => {
-                    const isVis = (el) => {
-                        const s = window.getComputedStyle(el);
-                        return s.display !== 'none' && s.visibility !== 'hidden' && (el.offsetWidth > 0 || el.offsetHeight > 0);
-                    };
-                    const nodes = Array.from(document.querySelectorAll(
-                        '[role="listbox"] [role="option"], [role="listbox"] li, [role="listbox"] a, [data-automation-id="promptOption"], .select2-results__option'
-                    )).filter(isVis);
-                    return nodes.map((el, idx) => ({
-                        idx,
-                        txt: (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim(),
-                    })).filter(it => it.txt && !/^(?:select(?:\\s+an?\\s+option|\\s+one)?|searching\\.\\.\\.|loading)$/i.test(it.txt));
-                }"""
-            )
+            raw_opts = await _read_listbox_options()
             opt_texts = [item["txt"] for item in raw_opts]
-            matched_opt = FieldResolver._match_option(value, opt_texts) if opt_texts else value
-            if matched_opt == value and country_hint and any(tok in label.lower() for tok in ("country phone", "phone country", "dial code")):
-                matched_opt = FieldResolver._match_option(country_hint, opt_texts)
-            target_low = value.strip().lower()
-            matched_low = matched_opt.strip().lower()
-            chosen_idx: Optional[int] = None
-            for item in raw_opts:
-                t_low = item["txt"].lower()
-                if t_low in (matched_low, target_low) or target_low in t_low:
-                    chosen_idx = item["idx"]
-                    break
+
+            def _resolve_listbox_idx(items_list: list[dict[str, Any]], texts_list: list[str]) -> tuple[Optional[int], str]:
+                matched = FieldResolver._match_option(value, texts_list) if texts_list else value
+                if matched == value and country_hint and any(tok in label.lower() for tok in ("country phone", "phone country", "dial code")):
+                    matched = FieldResolver._match_option(country_hint, texts_list)
+                t_target = value.strip().lower()
+                m_target = matched.strip().lower()
+                if not texts_list or (m_target == t_target and t_target not in [t.lower() for t in texts_list]):
+                    # Check word/substring strictly only if texts_list actually contains target
+                    for item in items_list:
+                        il = item["txt"].lower()
+                        if il == t_target or (t_target in il and (not t_target.isalpha() or re.search(rf"\b{re.escape(t_target)}\b", il))):
+                            return item["idx"], item["txt"]
+                    return None, matched
+                for item in items_list:
+                    if item["txt"].lower() == m_target:
+                        return item["idx"], item["txt"]
+                return None, matched
+
+            chosen_idx, _ = _resolve_listbox_idx(raw_opts, opt_texts)
+
+            # Virtualized or searchable ARIA listboxes (like Avature 240-country dropdown) load target only after typing hint
+            if chosen_idx is None and search_hint:
+                try:
+                    await page.keyboard.type(search_hint[:10], delay=35)
+                    await page.wait_for_timeout(400)
+                    raw_opts2 = await _read_listbox_options()
+                    if raw_opts2:
+                        raw_opts = raw_opts2
+                        opt_texts = [item["txt"] for item in raw_opts]
+                        chosen_idx, _ = _resolve_listbox_idx(raw_opts, opt_texts)
+                except Exception:
+                    pass
 
             if chosen_idx is not None:
                 marked = await page.evaluate(
@@ -1339,27 +1389,7 @@ async def run_workday_flow(
         await _fill_workday_experience_and_education(page, profile, log_fn)
 
         fields = await _scan_form_fields(page)
-        # Clean up stale phone value in Phone Extension or wrong mismatched Country Phone Code pill (e.g. Albania vs +91/India)
-        expected_code_digits = re.sub(r"\D", "", profile.personal.phone_country_code or "")
-        expected_country_low = (profile.personal.country or "").strip().lower()
-        for f in fields:
-            f_low = f["label"].lower()
-            cur_val = str(f.get("current_value") or "").strip()
-            if profile.personal.phone and "extension" in f_low and cur_val == profile.personal.phone.strip():
-                try:
-                    ext_loc = page.locator(f'[data-autoapply-id="{f["field_id"]}"]').first
-                    await ext_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
-                    await ext_loc.click(force=True, timeout=2000)
-                    await ext_loc.fill("")
-                    f["current_value"] = ""
-                except Exception:
-                    pass
-            elif any(tok in f_low for tok in ("country phone", "phone country", "dial code")) and cur_val:
-                cur_low = cur_val.lower()
-                matches_country = expected_country_low and expected_country_low in cur_low
-                matches_code = expected_code_digits and expected_code_digits in cur_val
-                if (expected_country_low or expected_code_digits) and not (matches_country or matches_code):
-                    f["current_value"] = ""
+        await _normalize_stale_fields(page, fields, profile)
         fields_to_resolve = [f for f in fields if not str(f.get("current_value") or "").strip()]
 
         if fields_to_resolve:

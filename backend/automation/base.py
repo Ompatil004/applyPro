@@ -322,7 +322,7 @@ class FieldResolver:
                 if num_val == 0 and any(tok in opt.lower() for tok in ("fresher", "none", "not applicable", "0 year")):
                     return opt
 
-        # Common education degree equivalence matching
+        # Common education degree equivalence matching (prefer generic options without unrelated country qualifiers)
         norm_t = f" {normalize_question(target)} "
         degree_groups = (
             (" bachelor ", " bachelors ", " bachelor s ", " bachelor s degree ", " b tech ", " btech ", " b e ", " be ", " b sc ", " bsc ", " undergraduate "),
@@ -332,10 +332,24 @@ class FieldResolver:
         )
         for group in degree_groups:
             if any(tok in norm_t for tok in group):
-                for opt in options:
-                    norm_o = f" {normalize_question(opt)} "
-                    if any(tok in norm_o for tok in group):
-                        return opt
+                candidates = [
+                    opt for opt in options if any(tok in f" {normalize_question(opt)} " for tok in group)
+                ]
+                if candidates:
+                    candidates.sort(
+                        key=lambda opt: (
+                            1 if ("(" in opt and "(" not in target) else 0,
+                            0 if any(p in opt.lower() for p in ("bachelor's", "bachelor degree", "bachelor of", "master's", "master degree")) else 1,
+                            len(opt),
+                        )
+                    )
+                    return candidates[0]
+
+        # Prefer whole-word boundary matches before substring (avoids "india" matching "british indian...")
+        word_re = re.compile(rf"\b{re.escape(t_low)}\b")
+        for opt in options:
+            if word_re.search(opt.strip().lower()):
+                return opt
 
         for opt in options:
             o_low = opt.strip().lower()
