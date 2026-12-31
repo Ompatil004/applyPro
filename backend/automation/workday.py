@@ -220,12 +220,20 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
                     fieldType = 'listbox';
                     currentVal = (el.innerText || el.value || '').trim();
                     if (/^select one$/i.test(currentVal)) currentVal = '';
+                } else if (el.getAttribute('data-uxi-widget-type') === 'selectinput' || el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]')) {
+                    fieldType = 'selectinput';
+                    const msBox = el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]') || el.parentElement;
+                    const pills = msBox
+                        ? Array.from(msBox.querySelectorAll('[data-uxi-widget-type="selectinputlistitem"], [data-automation-id="selectedItem"], li[data-automation-id="menuItem"]'))
+                        : [];
+                    const pillTexts = pills.map(p => (p.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+                    currentVal = pillTexts.length ? pillTexts.join(', ') : (el.value || '').trim();
                 } else if (type === 'number' || type === 'date' || type === 'email' || type === 'tel' || type === 'url') {
                     fieldType = type;
                 }
 
-                // A prefilled dial code like "+91" or "+1" with no subscriber digits is still unfilled
-                const isPhoneField = fieldType === 'tel' || /phone|mobile|telephone/i.test(rawLabel);
+                // A prefilled dial code like "+91" without subscriber digits is unfiltered ONLY for actual subscriber phone fields
+                const isPhoneField = fieldType === 'tel' || (/phone|mobile|telephone/i.test(rawLabel) && !/country|code|device|ext/i.test(rawLabel));
                 if (isPhoneField && currentVal) {
                     const digits = currentVal.replace(/\\D/g, '');
                     if (digits.length <= 4) {
@@ -431,6 +439,10 @@ async def _fill_control(
             return False
 
         if ftype == "select":
+            try:
+                await loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+            except Exception:
+                pass
             options = await loc.evaluate(
                 "(el) => Array.from(el.options).map(o => ({ value: o.value, text: (o.text || '').trim() }))"
             )
@@ -450,8 +462,68 @@ async def _fill_control(
                 return True
             return False
 
+        if ftype == "selectinput":
+            already_matches = await loc.evaluate(
+                """(el, target) => {
+                    const box = el.closest('[data-uxi-multiselect-id], [data-automation-id="multiselectInputContainer"]') || el.parentElement;
+                    if (!box) return false;
+                    const pills = Array.from(box.querySelectorAll('[data-uxi-widget-type="selectinputlistitem"], [data-automation-id="selectedItem"], li[data-automation-id="menuItem"]'));
+                    const tLow = target.trim().toLowerCase();
+                    const tDigits = target.replace(/\\D/g, '');
+                    return pills.some(p => {
+                        const txt = (p.innerText || '').trim().toLowerCase();
+                        if (!txt) return false;
+                        return txt === tLow || txt.includes(tLow) || (tDigits && txt.includes(tDigits));
+                    });
+                }""",
+                value,
+            )
+            if already_matches:
+                return True
+
+            try:
+                await loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                await page.wait_for_timeout(150)
+            except Exception:
+                pass
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(150)
+            await loc.click(force=True, timeout=3000)
+            await loc.fill("")
+            await loc.type(value.strip(), delay=25)
+            await page.keyboard.press("Enter")
+            await page.wait_for_timeout(750)
+
+            search_opts = page.locator('[role="listbox"] [role="option"], [data-automation-id="promptOption"]')
+            s_cnt = await search_opts.count()
+            target_low = value.strip().lower()
+            target_digits = re.sub(r"\D", "", value)
+            for i in range(s_cnt):
+                opt_loc = search_opts.nth(i)
+                try:
+                    if not await opt_loc.is_visible(timeout=100):
+                        continue
+                    txt = (await opt_loc.inner_text()).strip()
+                except Exception:
+                    continue
+                t_low = txt.lower()
+                if t_low == target_low or target_low in t_low or (target_digits and target_digits in txt):
+                    await opt_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                    await opt_loc.click(force=True)
+                    await page.wait_for_timeout(300)
+                    return True
+            await page.keyboard.press("Escape")
+            return False
+
         if ftype == "listbox":
-            await loc.click()
+            try:
+                await loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                await page.wait_for_timeout(150)
+            except Exception:
+                pass
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(120)
+            await loc.click(force=True, timeout=3000)
             await page.wait_for_timeout(450)
             listbox_opts = page.locator('[role="listbox"] [role="option"], [data-automation-id="promptOption"]')
             cnt = await listbox_opts.count()
@@ -460,14 +532,21 @@ async def _fill_control(
                 opt_loc = listbox_opts.nth(i)
                 txt = (await opt_loc.inner_text()).strip()
                 if txt.lower() == target_low or target_low in txt.lower():
-                    await opt_loc.click()
+                    await opt_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                    await opt_loc.click(force=True)
                     await page.wait_for_timeout(250)
                     return True
             await page.keyboard.press("Escape")
             return False
 
         # Standard text / textarea / email / tel / url / number / date
-        is_phone = ftype == "tel" or any(w in label.lower() for w in ("phone", "mobile", "telephone"))
+        try:
+            await loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+        except Exception:
+            pass
+        is_phone = (ftype == "tel" or any(w in label.lower() for w in ("phone", "mobile", "telephone"))) and not any(
+            w in label.lower() for w in ("country", "code", "device", "ext")
+        )
         final_value = value
         if is_phone:
             try:
@@ -478,7 +557,7 @@ async def _fill_control(
             if existing_val.startswith("+") and 1 <= len(digits_only_existing) <= 4 and not value.strip().startswith("+"):
                 final_value = f"{existing_val} {value.strip()}"
 
-        await loc.click()
+        await loc.click(force=True, timeout=3000)
         await loc.fill(final_value)
         if is_phone:
             try:
@@ -812,6 +891,18 @@ async def run_workday_flow(
         await _fill_workday_experience_and_education(page, profile, log_fn)
 
         fields = await _scan_form_fields(page)
+        # Clean up any stale phone value previously mis-filled into Phone Extension
+        if profile.personal.phone:
+            for f in fields:
+                if "extension" in f["label"].lower() and str(f.get("current_value") or "").strip() == profile.personal.phone.strip():
+                    try:
+                        ext_loc = page.locator(f'[data-autoapply-id="{f["field_id"]}"]').first
+                        await ext_loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                        await ext_loc.click(force=True, timeout=2000)
+                        await ext_loc.fill("")
+                        f["current_value"] = ""
+                    except Exception:
+                        pass
         fields_to_resolve = [f for f in fields if not str(f.get("current_value") or "").strip()]
 
         if fields_to_resolve:
@@ -947,7 +1038,7 @@ async def run_workday_flow(
             }"""
         )
         if err_text:
-            shot = await save_screenshot(page, job_id, f"wd_step{step}_validation")
+            shot = await save_screenshot(page, job_id, f"wd_step{step}_validation", db=resolver.db)
             reason = f"Validation message on '{step_hdr.strip()}': {err_text}"
             log_fn("warning", reason)
             return AutomationOutcome(
@@ -957,7 +1048,7 @@ async def run_workday_flow(
                 screenshot_path=shot,
             )
 
-    shot = await save_screenshot(page, job_id, "wd_max_steps")
+    shot = await save_screenshot(page, job_id, "wd_max_steps", db=resolver.db)
     return AutomationOutcome(
         status=JobStatus.WAITING_USER,
         pause_reason="Reached maximum automated Workday steps without final Submit. Please review in browser and click Resume.",

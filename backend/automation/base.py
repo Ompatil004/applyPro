@@ -78,6 +78,8 @@ class FieldResolver:
             return ResolvedField(p.phone_country_code, 0.92 if p.phone_country_code else 0.0, "profile")
         if " phone device " in q:
             return ResolvedField("Mobile", 0.92, "profile")
+        if " extension " in q or norm_label.endswith(" ext"):
+            return ResolvedField("", 0.0, "profile")
         if " phone " in q or " mobile " in q or " telephone " in q:
             return ResolvedField(p.phone, 0.97 if p.phone else 0.0, "profile")
         if " linkedin " in q:

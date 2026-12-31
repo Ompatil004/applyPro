@@ -671,6 +671,46 @@ async def test_remote_browser_interaction_on_paused_page(
         assert await login_page.evaluate("() => !window._honeypot && window._loggedEmail === 'om@example.com' && window._loggedPwLen === 16") is True
         assert await login_page.locator("#my-info").is_visible() is True
 
+        # Phone Extension must never get phone number, and Workday selectinput pill + sticky footer must resolve cleanly
+        ext_res = FieldResolver(profile=_build_profile(), db=db).resolve_rule_based("ext1", "Phone Extension", "text", [])
+        assert ext_res.value == ""
+
+        wd_phone_page = await browser.new_page(viewport={"width": 1000, "height": 500})
+        await wd_phone_page.set_content(
+            """<!DOCTYPE html><html><body style="margin:0;height:1400px;">
+              <form onsubmit="event.preventDefault(); window._submitted=true;">
+                <div style="margin-top:460px;" data-automation-id="formField-countryPhoneCode">
+                  <label for="phoneNumber--countryPhoneCode">Country Phone Code *</label>
+                  <div data-uxi-multiselect-id="m1" data-automation-id="multiselectInputContainer" style="position:relative;height:36px;">
+                    <li data-automation-id="menuItem" data-uxi-widget-type="selectinputlistitem">India (+91)</li>
+                    <input id="phoneNumber--countryPhoneCode" data-uxi-widget-type="selectinput" value="" style="width:200px;height:32px;" />
+                  </div>
+                </div>
+                <div style="margin-top:20px;">
+                  <label for="ext">Phone Extension</label>
+                  <input id="ext" type="text" value="555-777-8899" />
+                </div>
+                <div data-automation-id="pageFooter" style="position:fixed;bottom:0;left:0;right:0;height:70px;background:#fff;z-index:99;">
+                  <button data-automation-id="bottom-navigation-next-button" type="submit">Submit</button>
+                </div>
+              </form>
+            </body></html>"""
+        )
+        from backend.automation.workday import run_workday_flow
+
+        out_ph = await run_workday_flow(
+            page=wd_phone_page,
+            job_id="wd_ph",
+            profile=_build_profile(),
+            resolver=FieldResolver(profile=_build_profile(), db=db),
+            resume_pdf_path=None,
+            auto_submit=True,
+            confidence_threshold=0.78,
+            log_fn=lambda _l, _m: None,
+        )
+        assert await wd_phone_page.locator("#ext").input_value() == ""
+        assert "Country Phone Code" not in [pq.label for pq in out_ph.pending_questions]
+
         await browser.close()
 
 
