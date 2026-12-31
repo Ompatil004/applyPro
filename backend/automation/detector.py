@@ -149,6 +149,7 @@ async def detect_login_wall(page: Page) -> Optional[str]:
                     return (
                         id === 'methodbutton--file'
                         || id.startsWith('methodbutton--')
+                        || Boolean(el.closest('#manualRegisterMethodsForm'))
                         || t === 'with resume'
                         || t === 'upload resume'
                         || t === 'upload from computer'

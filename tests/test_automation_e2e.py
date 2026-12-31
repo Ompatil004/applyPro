@@ -1300,13 +1300,14 @@ async def test_avature_cookie_reload_and_with_resume_flow(
                   <h1>Technical Support Specialist</h1>
                   <h2>First time here?</h2>
                   <a id="methodButton--file" href="#upload" onclick="event.preventDefault(); document.getElementById('hiddenRes').click();">With resume</a>
-                  <form id="manualRegisterMethodsForm" style="height:0px;overflow:hidden;">
-                    <input id="hiddenRes" type="file" onchange="if (this.files.length) { window.location.href = '/PersonalInfo?uploaded=1'; }" />
+                  <form id="manualRegisterMethodsForm" style="display:none;" onsubmit="event.preventDefault(); window.location.href='/PersonalInfo?uploaded=1';">
+                    <input id="hiddenRes" type="file" onchange="if (this.files.length) { document.getElementById('manualRegisterMethodsForm').style.display='block'; }" />
+                    <button id="manualContinueBtn" type="submit">Continue</button>
                   </form>
                   <h2>Already registered?</h2>
                   <form id="submitForm">
-                    <label for="username">Username</label><input id="username" type="text" />
-                    <label for="password">Password</label><input id="password" type="password" />
+                    <label for="username">Username</label><input id="username" type="text" required />
+                    <label for="password">Password</label><input id="password" type="password" required />
                     <button id="login" type="button">Log in</button>
                   </form>
                 </body></html>"""

@@ -93,6 +93,20 @@ async def _try_trigger_resume_method_button(
                 if resume_pdf_path and resume_pdf_path.exists():
                     await fc.set_files(str(resume_pdf_path))
                     log_fn("success", f"Uploaded resume via '{btn_txt}': {resume_pdf_path.name}")
+                    await page.wait_for_timeout(1200)
+                    # Avature reveals a 'Continue' button inside form#manualRegisterMethodsForm after choosing the file
+                    cont_selectors = [
+                        'form#manualRegisterMethodsForm button:has-text("Continue")',
+                        'form#manualRegisterMethodsForm input[type="submit"]',
+                        'form#manualRegisterMethodsForm button[type="submit"]',
+                        'button:has-text("Continue")',
+                    ]
+                    for csel in cont_selectors:
+                        cloc = await find_first_visible(page, csel)
+                        if cloc is not None:
+                            log_fn("info", "Clicking 'Continue' after uploading resume...")
+                            await cloc.click()
+                            break
                     await page.wait_for_timeout(2000)
                     try:
                         await page.wait_for_load_state("domcontentloaded", timeout=10000)

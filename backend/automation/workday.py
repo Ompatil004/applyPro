@@ -193,6 +193,18 @@ async def _scan_form_fields(page: Page) -> list[dict[str, Any]]:
                     continue;
                 }
 
+                // Ignore optional right-hand 'Already registered?' login form when a guest/resume method exists (e.g. Avature)
+                const hasGuestPath = Boolean(document.querySelector('#methodButton--file, [id^="methodButton--"], #manualRegisterMethodsForm'));
+                if (hasGuestPath) {
+                    const enclosingForm = el.closest('form');
+                    if (
+                        el.closest('#submitForm')
+                        || (enclosingForm && enclosingForm.id !== 'manualRegisterMethodsForm' && enclosingForm.querySelector('input[type="password"]'))
+                    ) {
+                        continue;
+                    }
+                }
+
                 // Skip navigation/action buttons that are not dropdowns, checkboxes, or radios
                 if (tag === 'button' && el.getAttribute('aria-haspopup') !== 'listbox' && role !== 'combobox' && role !== 'checkbox' && role !== 'radio') {
                     continue;
